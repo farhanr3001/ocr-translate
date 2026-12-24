@@ -200,7 +200,7 @@ def test_a_row_found_in_two_pieces_is_one_row():
     joined = lambda *pieces: [' '.join(word for word, _ in words) for words, _ in continued(list(pieces))]
     assert joined(piece('to Tag', 354, 47), piece('him', 416, 26)) == ['to Tag him']
     assert joined(piece('him', 416, 26), piece('to Tag', 354, 47), piece('now', 449, 40)) == ['to Tag him now']
-    for right in (piece('him', 440, 26), piece('Him', 416, 26), piece('him', 416, 26, 60)):  # Far, new, large.
+    for right in (piece('him', 425, 26), piece('Him', 416, 26), piece('him', 416, 26, 60)):  # Far, new, large.
         assert len(joined(piece('to Tag', 354, 47), right)) == 2
     assert len(joined(piece('Done.', 354, 47), piece('him', 416, 26))) == 2
     # The Windows reader does the same.

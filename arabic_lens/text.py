@@ -321,7 +321,7 @@ def goes_on(left_text, left, right_text, right):
     low, high = sorted((left.h, right.h))
     return bool(re.match('[a-z]', right_text) and re.search('[A-Za-z,]$', left_text) and high < 1.6 * low
                 and min(left.bottom, right.bottom) - max(left.y, right.y) > .6 * low
-                and -.2 * low < right.x - left.right < 1.1 * high)
+                and -.2 * low < right.x - left.right < .8 * high)
 
 
 def continued_rows(lines):
