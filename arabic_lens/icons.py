@@ -28,16 +28,20 @@ PICTURE = re.compile('[©®™°¤§¶†‡※@\u2190-\u21ff\u2300-\u23ff\u2460
 GLUED = re.compile("([A-Za-z'’]{2,})(" + PICTURE.pattern + ')([A-Za-z]*[.,!?]?)')
 # A key's lettering glued on: "PressCTR to", "Press ESand", "pressr".
 RUN_ON = (re.compile('([A-Za-z]+[a-z])([A-Z0-9]{1,5})'), re.compile('([A-Z0-9]{1,4})([a-z]{2,})'),
-          re.compile(r'((?i:press|holding|hold|tap|click|push|hit|use))(\w{1,4})'))
+          re.compile(r'((?i:press|holding|hold|tap|click|push|hit|use))(\w{1,4})'),
+          re.compile('((?i:space|tab|ctrl|alt|esc|shift|enter))((?i:to|or|and))'))
+# An emoji read into the number before it: "at 8D". Units are left alone.
+COUNTED = re.compile(r'(\d{1,3})(?!(?i:am|pm|st|nd|rd|th|k|m|g|s|h|x|v|p|d|cm|mm|km|kg|gb|mb|hz|px|hp|xp|mp|up|in|ft|lb|oz)$)([A-Za-z]{1,2})')
 # A button's own lettering ("E", "L2"), or what a round one is misread as.
 KEY = re.compile('[A-Za-z0-9]|[A-Z][0-9]{1,2}|[LRZ][TBSLR123]|(?i:tab|alt|esc|del|ctrl|shift|space|enter)')
 # Numbers and punctuation stand for themselves: "(5)", "250", "&", "...".
 ORDINARY = re.compile(r'[\W\d]*\d[\W\d]+|[\W\d]+\d[\W\d]*|[&+/\-=–—.,:;!?…"\'‘’“”%$£€#*•·<>()،؛؟]+')
+TALL = re.compile('[A-Z0-9bdfhkl]')
 BUTTON_VERB = re.compile('press|hold|holding|tap|click|push|hit|use', re.I)
 # Before a single sign these ask for a button as well: "Turn (stick) to".
 PROMPT_VERB = re.compile(BUTTON_VERB.pattern + '|pressing|tapping|clicking|using|turn|rotate|move|pull', re.I)
 # What an emoji without letters in it is read as. A look at the ink decides.
-STRAY = re.compile('[*"“”‘’\'«»•·…^~=%<>]{1,3}')
+STRAY = re.compile('[*"“”‘’\'«»•·…^~=%<>.,]{1,3}')
 SENTENCE_WORDS = frozenset('a an the to for and or of on in at with from by you your i my is are it this that will can when until while then if not'.split())
 
 
@@ -180,7 +184,8 @@ def _cut(image, x0, y0, x1, y1):
 def _measure(image, words):
     """Capital height, baseline and contrast of the row's ordinary words."""
     tops, lower, bases, contrasts, tints = [], [], [], [], []
-    for word in words[:4]:
+    # Beside "me" and "a" alone an ordinary letter would look like a tall one.
+    for word in sorted(words[:8], key=lambda word: not TALL.search(word.text))[:4]:
         r = word.rect
         spare = max(3, round(r.h * .3))
         region, _, y0 = _cut(image, r.x, r.y - spare, r.right, r.bottom + spare)
@@ -202,7 +207,7 @@ def _measure(image, words):
             # Arabic has no capitals: most of the word's own height stands for one.
             tops.append(y0 + min(a for a, _ in rows)); bases.append(y0 + max(b for _, b in rows))
             continue
-        if re.search('[A-Z0-9bdfhkl]', word.text):
+        if TALL.search(word.text):
             tops.append(y0 + min(a for a, _ in rows))
         elif re.search('[ijt]', word.text):
             lower.append(y0 + min(a for a, _ in rows))  # Nearly as high.
@@ -225,6 +230,7 @@ class _Blob:
     apart: np.ndarray
     limit: float
     coloured: bool = False  # In strong colours, unlike lettering.
+    quiet: bool = False  # On a ground without any scenery.
 
 
 def _blobs(image, kind, left, right, most_uneven=1.0):
@@ -271,7 +277,8 @@ def _blobs(image, kind, left, right, most_uneven=1.0):
         strong = not kind.tinted and h >= cap * .72 and uneven < kind.contrast * .1
         blobs.append(_Blob(Rect(x0 + x, y0 + y, w, h), max(p[2] * p[3] for p in group) / (w * h), own,
                            apart[y:y + h, x:x + w], limit,
-                           strong and _chroma(region[y:y + h, x:x + w], own) > 70))
+                           strong and _chroma(region[y:y + h, x:x + w], own) > 70,
+                           uneven < kind.contrast * .03))
 
     def continues(blob, gap):
         return gap <= max(2, cap * .18) and blob.rect.h < cap * 1.18
@@ -297,6 +304,8 @@ def _reading_height(text):
     """How tall these characters are in print, in capital letters."""
     if re.search(r'[()\[\]{}|]', text):
         return 1.3
+    if re.search('[Qgjpqy]', text):
+        return 1.3  # With what hangs below the line.
     return .75 if re.fullmatch('[acemnorsuvwxz.,]+', text) else 1.0
 
 
@@ -356,34 +365,42 @@ def _pictorial(blob, kind, read=(), prompt=False):
     letters = [text for text in read if not PICTURE.fullmatch(text) and not STRAY.fullmatch(text)]
     if letters:
         # A ring or a box around something is read as "O" or as a bracket.
-        if framed and all(re.search(r'[OoCcDQ0()\[\]{}|]', text) for text in letters):
+        if framed and all(re.search(r'[OoCcD0()\[\]{}|]', text) for text in letters):
             return True
         height = cap * max(map(_reading_height, letters))
         if disc and all(re.search(r'[\[\]{}|]', text) for text in letters):
             return True  # No printed bracket is that full: the side of a key.
         slack = 1 if blob.limit > max(24, kind.contrast * .3) else .5  # Noise adds to the letters.
         if prompt and blob.whole >= .85:
-            if fill >= .74 and square and r.h >= cap * .8 or r.h > cap * 1.12 + slack:
+            # (Of the letters, only "8", "B" and "Q" look framed, and only very heavy
+            # ones are as full as a button and closed on all sides.)
+            full = fill >= .74 and square and r.h >= cap * (.72 if blob.coloured else .8) and _closed(blob.mask)
+            if full or framed and not re.search('[8BQ]', ''.join(letters)) or r.h > max(height, cap) * 1.12 + slack:
                 return True
-            if all(re.fullmatch(r'[OoCDQ0()]{1,2}', text) for text in letters) and _not_printed(blob):
+            if all(re.fullmatch(r'[Oo0()]{1,2}', text) for text in letters) and _not_printed(blob):
                 return True
         if blob.coloured and blob.whole >= .5:
             if fill >= .7 and square and r.h >= cap * .85 and all(text in 'O0o' for text in letters):
                 return True  # A coin behind its price.
-            if r.h >= height * 1.08 and r.w >= cap * 1.1:
-                return True  # Wider and higher than a letter of this line.
+            if r.h >= height * 1.08 + .5 and r.w >= cap * .95 or fill >= .7 and r.h >= cap * .85 and r.w >= r.h * 1.12:
+                return True  # Higher or wider than a letter of this line.
         if r.h < cap * .92:
             return False  # Low like the word "a", which heavy type fills as well.
         # Heavy type at a small size is as solid as a button: only a drawing
         # that stands taller than the letter it was taken for is one.
+        # Scenery that sticks to a letter does so on one side of it.
+        if slack == 1 and abs(r.y + r.h / 2 - (kind.top + kind.base) / 2) > cap * .12:
+            return False
         return (solid or disc) and r.h > height * 1.1 + slack or blob.whole >= .85 and r.h > height * 1.18 + 1
     if r.h <= cap * 1.15:
         # Anything else may be a short word that nobody read.
         if blob.coloured:
-            return framed or fill >= .45 and .75 * r.h <= r.w <= 1.4 * r.h and (r.h >= cap * .92 or fill >= .6)
+            # (In one piece: an unread red "to" is two letters.)
+            return framed or (fill >= .42 and blob.whole >= .85 and .75 * r.h <= r.w <= 1.4 * r.h
+                              and (r.h >= cap * .92 or fill >= .6))
         if r.h < cap * (.78 if prompt or read else .92):
             return False
-        return framed or (solid or disc) and .85 * r.h <= r.w <= cap * 1.3
+        return framed or (solid or disc) and .85 * r.h <= r.w <= cap * 1.3 or prompt and blob.whole >= .85 and _not_printed(blob)
     if blob.coloured and blob.whole >= .25 and .7 <= r.w / r.h <= 1.4:
         return True  # An emoji of several parts.
     return framed or blob.whole >= .85 or blob.whole >= .5 and fill >= .5 and r.w >= cap * .9
@@ -498,7 +515,7 @@ def _after(image, kind, words, last, moving):
         single = prompt and len(near) == 1 and all(len(word.text) <= 2 for word in misread)
         if (near and all(_pictorial(blob, kind, _within(blob, misread), single) for blob in near)
                 and sum(len(_within(blob, misread)) for blob in near + stop) == len(misread)):
-            if moving and not misread and not all(blob.coloured or _framed(blob.mask) for blob in near):
+            if moving and not misread and not all(blob.quiet or blob.coloured or _framed(blob.mask) for blob in near):
                 return None  # Something of the scenery may lie there for a moment.
             return start + 1, near, stop[0].rect if stop else None
     return None
@@ -581,7 +598,7 @@ def _unglued(image, words):
     from .text import plausible_word
     result = []
     for word in words:
-        parts = GLUED.fullmatch(word.text)
+        parts = GLUED.fullmatch(word.text) or COUNTED.fullmatch(word.text)
         if not parts and word.text.isalnum() and not plausible_word(word.text):
             parts = next((found for form in RUN_ON if (found := form.fullmatch(word.text))
                           and any(plausible_word(text) and len(text) > 1 for text in found.groups())), None)
@@ -613,7 +630,7 @@ def _columns(image, rect):
 
 def _suspicious(word):
     text = word.text
-    if PICTURE.fullmatch(text) or STRAY.fullmatch(text) or KEY.fullmatch(text.strip('.,:;')):
+    if PICTURE.fullmatch(text) or STRAY.fullmatch(text) or KEY.fullmatch(text.strip('.,:;•*[]{}|')) or COUNTED.fullmatch(text):
         return True
     if re.search(r'[()\[\]{}|]', text) and len(re.sub(r'\W', '', text)) <= 2 and not re.fullmatch(r'\(.+\)', text):
         return True  # The side of a key's frame, read as a bracket.

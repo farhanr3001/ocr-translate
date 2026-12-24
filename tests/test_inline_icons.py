@@ -1,5 +1,6 @@
 """Buttons, keys, coins and emoji inside a sentence stay pictures in the Arabic."""
 import asyncio
+import dataclasses
 import time
 
 import cv2
@@ -191,6 +192,55 @@ def test_a_lone_key_name_is_not_a_word_to_translate():
         assert judge.reason(TextBlock(text, Rect(0, 0, 40, 20)), manual=True) != 'key name', text
 
 
+@pytest.mark.parametrize('kind', ['green', 'red', 'coin', 'key:F'])
+def test_a_picture_the_moving_reader_says_nothing_about_ends_the_line(kind):
+    image, block, icons = picture(['See you all next week', (kind,)])
+    line, = find_icons(image, [block], True)
+    assert mark(line.text, line.icons) == f'See you all next week {MARKS[0]}'
+    image, block, _ = picture(['See you all next week', (kind,)], noise=45)
+    assert find_icons(image, [block], True)[0] is block  # Scenery there proves nothing.
+
+
+@pytest.mark.parametrize('kind, letter', [('green:A', 'O'), ('red:B', 'o'), ('ring:L3', 'O'), ('ring:L3', '0'), ('key:F', 'E')])
+@pytest.mark.parametrize('icon_size', [1.0, 1.25])
+def test_after_press_a_button_read_as_a_letter_is_still_the_button(kind, letter, icon_size):
+    image, block, icons = picture(['Press', (kind,), 'to crouch behind the wall'], read={1: letter}, icon_size=icon_size)
+    for moving in (False, True):
+        line, = find_icons(image, [block], moving)
+        assert mark(line.text, line.icons) == f'Press {MARKS[0]} to crouch behind the wall'
+
+
+@pytest.mark.parametrize('family', ['Segoe UI', 'Arial', 'Georgia', 'Bahnschrift'])
+@pytest.mark.parametrize('size', [15, 18, 24])
+def test_a_printed_letter_after_press_stays_a_letter(family, size):
+    for letter in 'OC0Q':
+        image, block, _ = picture([f'Press {letter} to crouch behind the wall'], family=family, size=size)
+        for moving in (False, True):
+            assert find_icons(image, [block], moving)[0] is block
+
+
+@pytest.mark.parametrize('size', [14, 16, 18])
+def test_the_word_a_beside_low_words_stays_a_word(size):
+    for family in ('Franklin Gothic Medium', 'Segoe UI Black'):
+        image, block, _ = picture(['Give me a minute and a cup of tea'], family=family, size=size, noise=9)
+        for moving in (False, True):
+            assert find_icons(image, [block], moving)[0] is block
+
+
+def test_small_lettering_inside_a_wide_key_does_not_split_its_row():
+    image, block, icons = picture(['Press', ('key:SPACE',), 'to feed the dog'], size=30)
+    lines, r = [], block.rect
+    for text, words in (('Press', block.words[:1]), ('to feed the dog', block.words[1:])):
+        start, end = words[0][1], words[-1][2]
+        lines.append(TextBlock(text, Rect(r.x + round(start * r.w), r.y, round((end - start) * r.w), r.h)))
+        lines[-1].words = tuple((word, (a - start) / (end - start), (b - start) / (end - start)) for word, a, b in words)
+    key = icons[0]
+    lines.append(TextBlock('SPACE', Rect(key.x + key.w // 5, key.y + key.h // 4, key.w * 3 // 5, key.h // 2)))
+    lines[-1].words = (('SPACE', 0.0, 1.0),)
+    line, = find_icons(image, lines)
+    assert mark(line.text, line.icons) == f'Press {MARKS[0]} to feed the dog'
+
+
 def test_lines_without_word_positions_or_icons_are_the_same_objects():
     image, block, _ = picture(['Press the button to open the door'])
     bare = TextBlock('Press the button', block.rect)
@@ -305,6 +355,18 @@ def test_a_row_with_an_icon_has_the_type_size_of_its_neighbours(pitch):
         view.fit_to_source(Rect(40, 100, 300, height), max_extra=60, line_height=18, line_pitch=pitch)
         sizes.append((view.document.defaultFont().pixelSize(), view.document.size().height()))
     assert sizes[0] == sizes[1]
+
+
+def test_a_box_moves_up_over_its_icon_only_into_free_space():
+    from arabic_lens.overlay import OverlayManager
+    icons, box, source = (icon(4),), Rect(38, 98, 300, 27), Rect(40, 100, 296, 19)
+    icons = (dataclasses.replace(icons[0], above=4, below=2),)
+    lift = lambda avoid, drawn: OverlayManager._lift(icons, box, source, avoid, drawn, 18, 1)
+    assert lift([], []) == 2
+    row = Rect(40, 72, 300, 20)
+    assert lift([row], []) == 0  # The row above will need up to 99 for its own size,
+    assert lift([row], [Rect(38, 70, 304, 24)]) == 2  # unless it is drawn and did not.
+    assert lift([row], [Rect(38, 70, 304, 27)]) == 0
 
 
 def test_text_without_icons_is_laid_out_exactly_as_before():
