@@ -36,6 +36,9 @@ class TextBlock:
     confidence: float | None = None
     standalone: bool = False
     container: Rect | None = None
+    # A recognized line's words as (text, left, right), in fractions of `rect`.
+    words: tuple = field(default=(), compare=False, repr=False)
+    icons: tuple = field(default=(), compare=False, repr=False)  # icons.Icon, in reading order.
 
 
 @dataclass
@@ -54,6 +57,7 @@ class Translation:
     notice: bool = False
     line_height: int = 0  # Physical height of one source text line (0 = unknown).
     line_pitch: int = 0  # Physical distance to a nearby row in the same column.
+    icons: tuple = field(default=(), compare=False, repr=False)  # Shown where `arabic` has their marks.
 
 
 def neighboring_line_pitch(source, lines):

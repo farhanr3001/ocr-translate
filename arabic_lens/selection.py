@@ -1,6 +1,7 @@
 from PySide6.QtCore import Qt, QRect, Signal
 from PySide6.QtGui import QPainter, QColor, QPen, QFont, QCursor
 from PySide6.QtWidgets import QWidget, QApplication
+from .languages import source_of
 from .models import Rect
 from .overlay import logical_to_physical, physical_to_logical
 from .windows import exclude_capture
@@ -150,7 +151,9 @@ class SelectionWindow(QWidget):
                 p.setPen(QColor('white')); p.setFont(QFont('Segoe UI', 20, QFont.Bold))
                 p.drawText(rect, Qt.AlignCenter, symbol)
         else:
-            p.drawText(QRect(0, 36, self.width(), 40), Qt.AlignCenter, self.localization.t("Drag around English text · Esc to cancel"))
+            p.drawText(QRect(0, 36, self.width(), 40), Qt.AlignCenter, self.localization.t(
+                "Drag around Arabic text · Esc to cancel" if source_of(self.localization.settings) == 'ar'
+                else "Drag around English text · Esc to cancel"))
 
 
 class SelectionManager:

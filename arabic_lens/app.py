@@ -7,7 +7,7 @@ import time
 from concurrent.futures import CancelledError
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
-from PySide6.QtCore import Qt, QTimer, QLockFile, QObject, Signal, Slot
+from PySide6.QtCore import Qt, QTimer, QLockFile, QObject, QRect, Signal, Slot
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QInputDialog, QMessageBox, QTextEdit, QProgressDialog
 from .config import SettingsService, protect_secret
 from .storage import TranslationStore
@@ -20,6 +20,7 @@ from .ui import SettingsWindow, ToolboxWindow, lens_icon
 from .overlay import OverlayManager, display_maps, physical_to_logical, DiagnosticOverlay
 from .selection import SelectionManager
 from .hotkeys import HotkeyManager
+from .languages import letters_of, other, source_of
 from .translation import validate_endpoint, TranslationError
 from .app_catalog import open_windows
 from .watch_dialogs import WatchPresetsDialog, WatchTargetDialog, PresetNameDialog
@@ -756,7 +757,7 @@ class Application:
             # translated lines stays uniform instead of being interrupted.
             chat_line = bool(split_speaker(result.source)[0])
             if not result.notice and not chat_line and (result.source.strip() == result.arabic.strip()
-                    or not re.search('[؀-ۿ]', result.arabic)):
+                    or not letters_of(other(source_of(self.settings))).search(result.arabic)):
                 # Nothing was translated (names, emotes, acronyms, links).
                 self.overlays.remove(result.id, immediate=True)
             else:
@@ -857,8 +858,13 @@ class Application:
             if changed & {'history_enabled', 'history_limit', 'cache_enabled'}:
                 self.store.prune()
                 self.window.refresh_history()
+            if 'source_language' in changed:
+                # Overlays in the old direction would be read as source text.
+                self.clear_overlays()
+                self.engine.change_languages()
+                self.window.rebuild(self.window.stack.currentIndex())
             if changed & {'provider', 'endpoint', 'model', 'azure_region', 'api_key', 'blocked_apps',
-                          'active_only', 'filter_ui', 'ignored'} and self.engine.watch:
+                          'active_only', 'filter_ui', 'ignored', 'source_language'} and self.engine.watch:
                 self.engine.set_watch(True)
             if 'show_translation_boxes' in changed and not self.settings.show_translation_boxes:
                 self.progress.clear()
@@ -1028,7 +1034,13 @@ def run(directory=None, minimized=False, smoke=False):
                     dict(success=success, offscreen_pixels=background_smoke, **details),
                     ensure_ascii=False), encoding='utf-8')
                 fixture.close()
-                qt.exit(0 if success else 1)
+                from .bundled_reader import self_test
+                try:
+                    reader = self_test()
+                except Exception as error:
+                    reader = {'success': False, 'error': f'{type(error).__name__}: {error}'}
+                (path / 'reader.json').write_text(json.dumps(reader, ensure_ascii=False), encoding='utf-8')
+                qt.exit(0 if success and reader['success'] else 1)
             def translated(result):
                 if result.id != 'manual':
                     return
@@ -1036,8 +1048,11 @@ def run(directory=None, minimized=False, smoke=False):
                     overlay = app.overlays.windows.get('manual')
                     visible = bool(overlay and overlay.isVisible() and not overlay.closing)
                     arabic = any('\u0600' <= char <= '\u06ff' for char in result.arabic)
-                    finish(visible and arabic, recognized=result.source, arabic=result.arabic,
-                           overlay_visible=visible)
+                    # Replace must lie over the words on every Windows build.
+                    words, box = physical_to_logical(result.rect)[1], overlay.geometry() if overlay else None
+                    covers = bool(box) and box.adjusted(-3, -3, 3, 3).contains(QRect(words.x, words.y, words.w, words.h))
+                    finish(visible and arabic and covers, recognized=result.source, arabic=result.arabic,
+                           overlay_visible=visible, covers_text=covers, windows=sys.getwindowsversion().build)
                 QTimer.singleShot(100, verify)
             app.engine.translated.connect(translated)
             app.engine.manual_failed.connect(lambda code, *_: finish(False, error=code))

@@ -61,6 +61,53 @@ def test_fullscreen_overlap_prefers_complete_paragraph_without_touching_other_zo
     assert events==['watch-0-1'] and list(scene.segments)==['watch-0-2']
 
 
+def _two_tiles(first):
+    """A left tile holding `first`, and a right one that overlaps it."""
+    from arabic_lens.engine import Engine
+    from arabic_lens.anchors import VisualAnchors
+    from arabic_lens.scene import TextScene
+    left, right = TextScene('watch-0-'), TextScene('watch-1-')
+    left.reconcile([first], [Rect(0, 0, 640, 480)], None, 0)
+    states = {0: {'bounds': Rect(0, 0, 640, 480), 'namespace': '0-', 'scene': left},
+              1: {'bounds': Rect(340, 0, 640, 480), 'namespace': '1-', 'scene': right}}
+    events = []
+    fake = SimpleNamespace(zone_states=states, jobs={}, anchors=VisualAnchors(), removed=SimpleNamespace(emit=events.append))
+    fake._retire_segment = lambda st, sid, **kw: Engine._retire_segment(fake, st, sid, **kw)
+    return fake, states, events
+
+
+def test_a_word_cut_out_of_a_neighbours_line_gets_no_overlay_of_its_own():
+    from arabic_lens.engine import reconcile_zone_blocks
+    line = TextBlock('Keep target in center of the screen to Tag him', Rect(53, 408, 389, 25))
+    fake, states, _ = _two_tiles(line)
+    for text, x, y, w, h in (('-Tag', 369, 408, 31, 25), ('Taz', 357, 410, 42, 23), ('him', 410, 404, 32, 31)):
+        assert reconcile_zone_blocks(fake, states[1], states[1]['bounds'], [TextBlock(text, Rect(x - 340, y, w, h))]) == []
+    # A label right below or behind the line is a text of its own.
+    for text, x, y, w, h in (('Skip', 380, 440, 40, 22), ('Skip', 455, 408, 40, 25)):
+        own = TextBlock(text, Rect(x - 340, y, w, h))
+        assert reconcile_zone_blocks(fake, states[1], states[1]['bounds'], [own]) == [own]
+
+
+def test_a_cut_word_yields_once_the_neighbour_reads_the_whole_line():
+    from arabic_lens.engine import reconcile_zone_blocks
+    fake, states, events = _two_tiles(TextBlock('Taz', Rect(357, 408, 42, 25)))
+    whole = TextBlock('Keep target in center of the screen to Tag him', Rect(53, 408, 389, 25))
+    states[1]['bounds'] = Rect(0, 0, 980, 480)
+    assert reconcile_zone_blocks(fake, states[1], states[1]['bounds'], [whole]) == [whole]
+    assert events == ['watch-0-1']
+
+
+def test_a_label_inside_a_neighbours_paragraph_is_not_judged_by_its_place():
+    """A paragraph's rectangle also spans what stands beside its short last line."""
+    from arabic_lens.engine import reconcile_zone_blocks
+    paragraph = TextBlock('Destroying hard rocks yields valuable materials like ores and jewels', Rect(20, 300, 600, 70))
+    paragraph._last_line = SimpleNamespace(rect=Rect(20, 345, 80, 25))
+    fake, states, _ = _two_tiles(paragraph)
+    states[0]['scene'].segments['watch-0-1'].line_height = 25
+    own = TextBlock('Skip', Rect(560 - 340, 346, 40, 22))
+    assert reconcile_zone_blocks(fake, states[1], states[1]['bounds'], [own]) == [own]
+
+
 def test_short_lowercase_continuation_remains_in_its_paragraph():
     from arabic_lens.text import group_lines
     blocks=group_lines([TextBlock('The driver does not concern themselves with speed',Rect(0,0,400,14)),
@@ -138,8 +185,8 @@ def test_translation_parallelism_dedup_failure_and_lock_cleanup(tmp_path):
                 return 'ترجمة'
         provider=Provider();store=TranslationStore(tmp_path/'cache.db',Settings())
         service=TranslationService(provider,store)
-        results=await asyncio.gather(*(service.translate(t) for t in ['Home','Home','Explore','Broken']),return_exceptions=True)
-        assert provider.calls.count('Home')==1 and provider.peak>1
+        results=await asyncio.gather(*(service.translate(t) for t in ['Garden','Garden','Explore','Broken']),return_exceptions=True)
+        assert provider.calls.count('Garden')==1 and provider.peak>1
         assert results[0][0]=='ترجمة' and results[1][1]
         assert isinstance(results[-1],TranslationError) and not service.locks
         store.close()

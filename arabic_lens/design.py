@@ -1,4 +1,5 @@
 """Light desktop design primitives. All artwork is rendered natively by Qt."""
+from pathlib import Path
 from PySide6.QtCore import Qt, Signal, QRectF, QPointF
 from PySide6.QtGui import QPainter, QColor, QPen, QIcon, QPixmap, QPainterPath, QLinearGradient
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QSlider, QSpinBox, QSizePolicy, QAbstractSpinBox, QCheckBox
@@ -33,6 +34,7 @@ QPushButton#nav:hover { background: #e3ebde; color: #284e38; }
 QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QKeySequenceEdit { background: #c8d3ca; color: #2c4334; border: 1px solid #b4c9b4; border-radius: 6px; padding: 6px 9px; min-height: 19px; selection-background-color: #d8eacc; selection-color: #173d28; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QKeySequenceEdit:focus { border-color: #6b9f7c; }
 QComboBox::drop-down { border: 0; width: 24px; }
+QComboBox::down-arrow { image: url("CHEVRON"); width: 12px; height: 12px; }
 QComboBox QAbstractItemView { background: #c8d3ca; color: #324b39; selection-background-color: #e2efdc; }
 QCheckBox { spacing: 10px; padding: 5px 0; color: #3e5343; }
 QCheckBox::indicator { width: 31px; height: 17px; border: 1px solid #c8d4c4; border-radius: 9px; background: #e5ebe0; }
@@ -96,6 +98,10 @@ class ToggleCheckBox(QCheckBox):
         p.setPen(QPen(QColor("#b9cbb7"), .5))
         p.setBrush(QColor("#c8d3ca"))
         p.drawEllipse(QRectF(x, (self.height() - 13) / 2, 13, 13))
+
+
+# A file is the only way to give a style sheet a drawn arrow.
+STYLE = STYLE.replace('CHEVRON', (Path(__file__).parent / 'data/chevron.png').as_posix())
 
 
 def line_icon(kind, size=22, color="#527462"):

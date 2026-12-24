@@ -124,8 +124,11 @@ def test_overlay_changes_persist_without_applying_other_settings(qt, tmp_path):
     try:
         window.overlay_fields["font_size"].setValue(32)
         window.overlay_fields["background_opacity"].setValue(63)
-        QTest.qWait(40)
-        loaded = SettingsService(tmp_path).settings
+        for _ in range(50):  # Laying out the window may take longer than the timer.
+            QTest.qWait(40)
+            loaded = SettingsService(tmp_path).settings
+            if loaded.overlay.background_opacity == 63:
+                break
         assert (loaded.overlay.font_size, loaded.overlay.background_opacity) == (32, 63)
         assert loaded.shortcuts == Settings().shortcuts
     finally:

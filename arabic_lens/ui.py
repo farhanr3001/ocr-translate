@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QWidget, QMainWindow, QVBoxLayout, QHBoxLayout, Q
     QFrame, QScrollArea, QStackedWidget, QComboBox, QCheckBox, QButtonGroup, QSpinBox, QLineEdit, QListWidget,
     QFormLayout, QKeySequenceEdit, QInputDialog, QMessageBox, QColorDialog, QSizePolicy, QListWidgetItem, QTextEdit, QTreeWidget, QTreeWidgetItem)
 from .config import DEFAULT_IGNORE, OverlaySettings
+from .languages import other, source_of
 from .overlay import ArabicSurface
 
 from .design import STYLE, SliderSpin, line_icon, PreviewScene, ToggleCheckBox
@@ -93,6 +94,9 @@ class SettingsWindow(QMainWindow):
     def t(self, text):
         return self.l.t(text)
 
+    def by_direction(self, from_english, from_arabic):
+        return from_arabic if source_of(self.settings) == 'ar' else from_english
+
     def label(self, text, name=None):
         label = QLabel(self.t(text))
         if name:
@@ -148,7 +152,8 @@ class SettingsWindow(QMainWindow):
         self.sidebar_language.setCurrentIndex(1 if self.settings.language == "ar" else 0)
         side.addWidget(self.sidebar_language)
         side.addSpacing(10)
-        side.addWidget(self.label("English to Arabic · On-device recognition", "muted"))
+        side.addWidget(self.label(self.by_direction("English to Arabic · On-device recognition",
+                                                    "Arabic to English · On-device recognition"), "muted"))
         row.addWidget(sidebar)
         content = QVBoxLayout()
         content.setContentsMargins(28, 26, 28, 18)
@@ -231,7 +236,7 @@ class SettingsWindow(QMainWindow):
     def navigate(self, index):
         self.stack.setCurrentIndex(index)
         titles = ["Home", "General", "Translation", "Watch Mode", "Overlay", "Shortcuts", "Ignore List", "History"]
-        subtitles = ["Your screen, a little easier to understand.", "Set up the app around your routine.", "Choose how your English text becomes Arabic.", "Choose what gets translated on your screen.", "Make translations fit your screen.", "Your favourite actions, within reach.", "Less clutter. Keep the words that matter.", "Find a line you translated earlier."]
+        subtitles = ["Your screen, a little easier to understand.", "Set up the app around your routine.", self.by_direction("Choose how your English text becomes Arabic.", "Choose how your Arabic text becomes English."), "Choose what gets translated on your screen.", "Make translations fit your screen.", "Your favourite actions, within reach.", "Less clutter. Keep the words that matter.", "Find a line you translated earlier."]
         self.page_title.setText(self.t(titles[index]))
         self.page_subtitle.setText(self.t(subtitles[index]))
         for i, button in enumerate(self.navs):
@@ -315,9 +320,10 @@ class SettingsWindow(QMainWindow):
 
     def make_scene(self, appearance):
         scene = PreviewScene()
-        source = QLabel("You need to find the key before sunset.", scene)
+        examples = ("You need to find the key before sunset.", "عليك العثور على المفتاح قبل غروب الشمس.")
+        source = QLabel(self.by_direction(*examples), scene)
         source.setStyleSheet("QLabel { background: #f8f4e9; color: #3c4937; border: 1px solid #c6c9b5; border-radius: 6px; padding: 8px 16px; font-size: 14px; }")
-        surface = ArabicSurface(appearance, "عليك العثور على المفتاح قبل غروب الشمس.")
+        surface = ArabicSurface(appearance, self.by_direction(*examples[::-1]), rtl=source_of(self.settings) != 'ar')
         surface.setParent(scene)
         scene.source, scene.surface = source, surface
         scene.arrange()
@@ -325,13 +331,13 @@ class SettingsWindow(QMainWindow):
 
     def home(self, layout):
         top = self.card(layout)
-        self.section_header(top, "English on screen. Arabic in the moment.", "A quiet subtitle beside the words you want to understand.", "Translation")
+        self.section_header(top, self.by_direction("English on screen. Arabic in the moment.", "Arabic on screen. English in the moment."), "A quiet subtitle beside the words you want to understand.", "Translation")
         scene, surface = self.make_scene(copy.deepcopy(self.settings.overlay))
         top.addWidget(scene)
         top.addWidget(self.label("Appearance example · Your apps stay in control", "muted"))
         modes = self.card(layout)
         self.section_header(modes, "How would you like to translate?", "Start with Watch Mode, or select just the text you need.", "capture")
-        for title, description, action, icon in (("Watch Mode", "Follow text automatically as your screen changes.", "watch", "eye"), ("Quick Translate", "Select text anywhere. Arabic appears on release.", "quick", "capture")):
+        for title, description, action, icon in (("Watch Mode", "Follow text automatically as your screen changes.", "watch", "eye"), ("Quick Translate", self.by_direction("Select text anywhere. Arabic appears on release.", "Select text anywhere. English appears on release."), "quick", "capture")):
             row = QHBoxLayout()
             row.setSpacing(16)
             glyph = QLabel()
@@ -394,11 +400,34 @@ class SettingsWindow(QMainWindow):
             self.update_status_label.setText(self.t(text) + detail)
 
     def translation(self, layout):
-        self.heading(layout, "Translation", "English → Modern Standard Arabic")
+        self.heading(layout, "Translation", "")
+        languages = self.card(layout)
+        languages.addWidget(self.label("Languages", "sectionTitle"))
+        languages.addWidget(self.label("Text in the first language is read from your screen and shown in the second.", "muted"))
+        row = QHBoxLayout()
+        names = [("en", "English"), ("ar", "Arabic")]
+        source = source_of(self.settings)
+        self.language_from, self.language_into = QComboBox(), QComboBox()
+        for combo, chosen, title in ((self.language_from, source, "Translate from"), (self.language_into, other(source), "Into")):
+            for value, name in names:
+                combo.addItem(self.t(name), value)
+            combo.setCurrentIndex(combo.findData(chosen))
+            combo.setMinimumWidth(170)
+            combo.setAccessibleName(self.t(title))
+            column = QVBoxLayout()
+            column.addWidget(self.label(title, "muted"))
+            column.addWidget(combo)
+            row.addLayout(column)
+            row.addSpacing(14)
+        row.addStretch()
+        languages.addLayout(row)
+        # Two languages: choosing one side always sets the other.
+        self.language_from.currentIndexChanged.connect(lambda: self.choose_languages(self.language_from.currentData()))
+        self.language_into.currentIndexChanged.connect(lambda: self.choose_languages(other(self.language_into.currentData())))
         card = self.card(layout)
         card.addWidget(self.label("Translation setup", "sectionTitle"))
         title = QHBoxLayout()
-        built_in_name = self.label("Built-in Arabic translation")
+        built_in_name = self.label("Built-in translation")
         built_in_name.setWordWrap(False)
         title.addWidget(built_in_name)
         self.builtin_toggle = ToggleCheckBox(self.t("On" if self.settings.provider == 'Built-in offline' else 'Off'))
@@ -418,7 +447,7 @@ class SettingsWindow(QMainWindow):
         advanced_layout = QVBoxLayout(self.translation_advanced)
         advanced_layout.setContentsMargins(0, 0, 0, 0)
         form = self.form(advanced_layout)
-        self.combo(form, "provider", "Provider", [("Built-in offline", "Built-in Arabic translation"), ("Chat compatible", "Chat compatible"), ("Azure Translator", "Azure Translator")])
+        self.combo(form, "provider", "Provider", [("Built-in offline", "Built-in translation"), ("Chat compatible", "Chat compatible"), ("Azure Translator", "Azure Translator")])
         self.edit(form, "endpoint", "Base URL", "https://your-provider.example/v1")
         self.edit(form, "model", "Model", "Your provider's model name")
         self.key_field = QLineEdit()
@@ -449,7 +478,7 @@ class SettingsWindow(QMainWindow):
         row = QHBoxLayout()
         self.translation_input = QTextEdit()
         self.translation_input.setAcceptRichText(False)
-        self.translation_input.setPlaceholderText(self.t("Type or paste English text here…"))
+        self.translation_input.setPlaceholderText(self.t(self.by_direction("Type or paste English text here…", "Type or paste Arabic text here…")))
         self.translation_input.setPlainText(self.translation_draft)
         self.translation_input.setFixedHeight(120)
         self.translation_input.textChanged.connect(lambda: setattr(self, 'translation_draft', self.translation_input.toPlainText()))
@@ -461,8 +490,17 @@ class SettingsWindow(QMainWindow):
         from .ui_controls import TranslationResult
         self.translation_feedback = TranslationResult()
         self.translation_feedback.setFixedHeight(135)
-        self.translation_feedback.setPlaceholderText(self.t('Your Arabic translation appears here.'))
+        self.translation_feedback.setPlaceholderText(self.t(self.by_direction('Your Arabic translation appears here.', 'Your English translation appears here.')))
         translator.addWidget(self.translation_feedback)
+
+    def choose_languages(self, source):
+        for combo, language in ((self.language_from, source), (self.language_into, other(source))):
+            combo.blockSignals(True)
+            combo.setCurrentIndex(combo.findData(language))
+            combo.blockSignals(False)
+        if source != source_of(self.settings):
+            # The page is rebuilt after saving; let this signal finish first.
+            QTimer.singleShot(0, lambda: self.apply_requested.emit({'source_language': source}))
 
     def use_builtin(self):
         self.set_builtin_mode(True, save=True)
@@ -486,7 +524,7 @@ class SettingsWindow(QMainWindow):
     def translate_input(self):
         text = self.translation_input.toPlainText().strip()
         if not text:
-            self.translation_feedback.setText(self.t('Enter English text to translate.'))
+            self.translation_feedback.setText(self.t(self.by_direction('Enter English text to translate.', 'Enter Arabic text to translate.')))
             return
         if len(text) > 6000:
             self.translation_feedback.setText(self.t('Please translate up to 6000 characters at a time.'))

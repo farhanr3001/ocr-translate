@@ -1,4 +1,7 @@
+from .languages import source_of
+
 AR = {
+    'No readable Arabic found. Try a closer selection.': 'لم يُعثر على نص عربي مقروء. جرّب تحديدًا أقرب.',
     'Screen translation unavailable': 'تعذرت ترجمة الشاشة',
     'The selected window moved or closed. Select the text again.': 'تحركت النافذة المحددة أو أُغلقت. حدّد النص مرة أخرى.',
     'Translate as your screen changes': 'ترجمة مع تغيّر محتوى شاشتك',
@@ -10,6 +13,16 @@ AR = {
     'Detected': 'تم الاكتشاف', 'Queued': 'في الانتظار', 'Translating': 'جارٍ الترجمة',
     'Ready': 'جاهز', 'Retrying': 'إعادة المحاولة', 'Unavailable': 'تعذرت الترجمة',
     'Arabic': 'العربية', 'English': 'الإنجليزية',
+    'Languages': 'اللغات', 'Translate from': 'الترجمة من', 'Into': 'إلى', 'Built-in translation': 'الترجمة المدمجة',
+    'Text in the first language is read from your screen and shown in the second.': 'يُقرأ النص باللغة الأولى من شاشتك ويُعرض باللغة الثانية.',
+    'Arabic to English · On-device recognition': 'من العربية إلى الإنجليزية · التعرّف على الجهاز',
+    'Choose how your Arabic text becomes English.': 'اختر كيف يتحول النص العربي إلى الإنجليزية.',
+    'Arabic on screen. English in the moment.': 'العربية على الشاشة. والإنجليزية في لحظتها.',
+    'Select text anywhere. English appears on release.': 'حدّد نصًا في أي مكان. تظهر الإنجليزية عند الإفلات.',
+    'Type or paste Arabic text here…': 'اكتب النص العربي أو الصقه هنا…',
+    'Your English translation appears here.': 'تظهر الترجمة الإنجليزية هنا.',
+    'Enter Arabic text to translate.': 'أدخل نصًا عربيًا لترجمته.',
+    'Drag around Arabic text · Esc to cancel': 'اسحب حول النص العربي · اضغط Esc للإلغاء',
     'Your Arabic translation appears here.': 'تظهر الترجمة العربية هنا.',
     "Hold to show close buttons": "اضغط باستمرار لإظهار أزرار الإغلاق",
     "Match source appearance": "مطابقة مظهر المصدر",
@@ -195,4 +208,6 @@ class LocalizationService:
         return AR.get(text, text) if self.settings.language == "ar" else text
 
     def status(self, code):
+        if code == 'no_text' and source_of(self.settings) == 'ar':
+            return self.t('No readable Arabic found. Try a closer selection.')
         return self.t(STATUS.get(code, code))

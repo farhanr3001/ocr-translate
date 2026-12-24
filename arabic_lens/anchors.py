@@ -86,7 +86,10 @@ class VisualAnchors:
     def identical(current, original):
         if current.shape != original.shape:
             return False
-        difference = np.abs(current.astype(np.int16) - original.astype(np.int16)) > 24
+        # Letters read while they faded out are hardly brighter than what is
+        # left without them, so a faint sample is compared more closely.
+        limit = max(6, min(24, (int(original.max()) - int(original.min())) // 3)) if original.size else 24
+        difference = np.abs(current.astype(np.int16) - original.astype(np.int16)) > limit
         if np.count_nonzero(difference) <= 12:
             return True
         # A blinking text caret (or a thin cursor/selection edge) changes one

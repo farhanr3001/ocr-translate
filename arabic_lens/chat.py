@@ -121,6 +121,7 @@ def join_speaker_runs(lines):
     that is only "[time] name[:]" followed closely on the same baseline by more
     text becomes one "time name: message" line.
     """
+    from .icons import mark, unmark
     from .models import TextBlock
     lines = sorted(lines, key=lambda l: (l.rect.y, l.rect.x))
     used, joined = set(), {}
@@ -144,12 +145,13 @@ def join_speaker_runs(lines):
         if best is None:
             continue
         right = lines[best[1]]
-        message = re.sub(r'^\s*[•�.:;·]\s*', '', right.text)
+        message = re.sub(r'^\s*[•�.:;·]\s*', '', mark(right.text, right.icons))
         message = re.sub(r'\s*[•�]\s*$', '', message)
         head = left.text.rstrip().rstrip(':;.').rstrip()
         used.update((i, best[1]))
-        joined[i] = TextBlock(head + ': ' + message, left.rect.union(right.rect), left.confidence,
-                              False, left.container if left.container == right.container else None)
+        text, icons = unmark(head + ': ' + message, right.icons)
+        joined[i] = TextBlock(text, left.rect.union(right.rect), left.confidence,
+                              False, left.container if left.container == right.container else None, icons=icons)
     return [joined[i] if i in joined else line for i, line in enumerate(lines)
             if i in joined or i not in used]
 

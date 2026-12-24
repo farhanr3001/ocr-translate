@@ -4,8 +4,9 @@ import threading
 import time
 import math
 from dataclasses import replace
+from difflib import SequenceMatcher
 from PySide6.QtCore import QObject, Signal
-from .windows import CaptureService, PreviewCaptureService, active_window, window_identity, source_window_current, window_at_rect
+from .windows import CaptureService, PreviewCaptureService, active_window, window_identity, source_window_current, window_at_rect, monitor_rect, unfocused
 from .models import Rect, Translation, neighboring_line_pitch
 from .ocr import WindowsOcrProvider, OcrService
 from .translation import HttpTranslationProvider, TranslationService, TranslationError
@@ -13,9 +14,14 @@ from .text import TextFilterService, belongs_to_region
 from .detection import TextRegionDetector, RegionTracker
 from .app_catalog import AppBlockService
 from .anchors import VisualAnchors
+from .icons import mark, plain, shifted
+from .languages import source_of
 from .scene import TextScene
+from .screen_changes import ScreenChanges
+from .readings import background_moves, believable, numbers, partial_reread, quality, same_line_reread, swap_numbers, text_appeared, words_remain
 
 log = logging.getLogger(__name__)
+SCENERY = .5  # Seconds of large changes after which an area counts as moving pictures.
 
 
 def whole_screen_tiles(bounds, preview_shape):
@@ -45,6 +51,12 @@ def whole_screen_tiles(bounds, preview_shape):
             yield core, padded, (px0, py0, px1, py1)
 
 
+def different(current, previous, limit):
+    """1 where any channel of two captures differs by more than `limit`, else 0."""
+    import cv2
+    return cv2.bitwise_not(cv2.inRange(cv2.absdiff(current, previous), (0,) * 4, (limit,) * 4)) & 1
+
+
 def dirty_capture_rects(previous, current, bounds, preview_bounds=None, tracked=()):
     """Map changed preview islands to small physical OCR crops.
 
@@ -57,7 +69,7 @@ def dirty_capture_rects(previous, current, bounds, preview_bounds=None, tracked=
 
     if previous is None:
         return [bounds]
-    mask = np.any(np.abs(current.astype(np.int16) - previous.astype(np.int16)) > 12, axis=2).astype(np.uint8)
+    mask = different(current, previous, 12)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
         cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3)))
     _, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -105,14 +117,14 @@ def same_words(source, blocks):
     key = normalize(source)
     if not key:
         return False
-    compact = re.sub(r'[^a-z0-9]', '', key)
+    compact = re.sub('[^a-z0-9\u0621-\u064a]', '', key)
     candidates = [normalize(block.text) for block in blocks]
     if len(candidates) > 1:
         candidates.append(normalize(' '.join(block.text for block in blocks)))
     for text in candidates:
         if not text:
             continue
-        letters = re.sub(r'[^a-z0-9]', '', text)
+        letters = re.sub('[^a-z0-9\u0621-\u064a]', '', text)
         if letters == compact or (len(compact) >= 8 and compact in letters):
             return True
         ratio = similarity(key, text)
@@ -164,7 +176,40 @@ def contained_text(small_text, small_rect, large_text, large_rect):
     if intersection.w * intersection.h < area * .9:
         return False
     small, large = normalize(small_text), normalize(large_text)
-    return bool(small) and len(large) > len(small) + 3 and small in large
+    if not small or len(large) <= len(small) + 3:
+        return False
+    # The same pixels, read a little differently: "mave nightmares".
+    return small in large or len(small) >= 8 and sum(
+        run.size for run in SequenceMatcher(None, small, large, autojunk=False).get_matching_blocks() if run.size >= 3) >= .8 * len(small)
+
+
+def cut_from_line(small_text, small_rect, large_text, large_rect, large_line):
+    """A tile's edge may cut a row anywhere and leave one word of it.
+
+    `large_line` is the height of the longer reading's type. Within a single
+    row the place alone decides: both units looked at the same pixels, so a
+    word there is part of the row however it was read ("-Tag", "Taz").
+    """
+    if large_rect.h > large_line * 1.6 or len(small_text) >= len(large_text) * .6 or quality(large_text) < .6:
+        return False
+    inside = small_rect.intersect(large_rect)
+    return (large_rect.w >= small_rect.w * 1.5 and small_rect.h <= large_rect.h * 1.6
+            and inside.w >= small_rect.w * .9 and inside.h >= small_rect.h * .6)
+
+
+def rows_of(block, rect):
+    """The lines of a paragraph as (text, rectangle) where `rect` holds the whole."""
+    lines = getattr(block, '_lines', None) or []
+    if len(lines) < 2:
+        return [(block.text, rect)]
+    x, y = min(line.rect.x for line in lines), min(line.rect.y for line in lines)
+    return [(line.text, Rect(rect.x + line.rect.x - x, rect.y + line.rect.y - y, line.rect.w, line.rect.h)) for line in lines]
+
+
+def piece_of(small_text, small_rect, large_block, large_rect, large_line):
+    """One tile holds text of which this is only what another tile saw."""
+    return contained_text(small_text, small_rect, large_block.text, large_rect) or any(
+        cut_from_line(small_text, small_rect, text, rect, large_line) for text, rect in rows_of(large_block, large_rect))
 
 
 def typical_line_height(segment, segments):
@@ -183,7 +228,7 @@ def readable_item(text):
     """Real on-screen text worth keeping clear of, not OCR noise from
     scenery (a single stray glyph, dashes, punctuation)."""
     import re
-    return bool(re.search(r'[A-Za-z0-9]{2}', text))
+    return bool(re.search('[A-Za-z0-9\u0621-\u064a]{2}', text))
 
 
 def same_place_text(a_text, a_rect, b_text, b_rect):
@@ -194,6 +239,16 @@ def same_place_text(a_text, a_rect, b_text, b_rect):
     return a_rect.overlap(b_rect) >= .5 and text_related(normalize(a_text), normalize(b_text))
 
 
+def _gray_frame(engine, bounds):
+    """What is on screen right now, or None where it cannot be seen."""
+    from .scene import _gray
+    try:
+        frame, protected = engine._masked(engine.capture.capture(bounds).copy(), bounds)
+    except OSError:
+        return None
+    return None if protected else _gray(frame)
+
+
 def reconcile_zone_blocks(engine, state, bounds, blocks):
     """Suppress only overlapping fragments; never touch disjoint watch areas.
 
@@ -201,6 +256,7 @@ def reconcile_zone_blocks(engine, state, bounds, blocks):
     overlap. A block that is merely part of another unit's longer block is a
     duplicate; a shorter block held by another unit yields to the longer one.
     """
+    from .scene import first_line_height
     kept = []
     for block in blocks:
         absolute = Rect(bounds.x+block.rect.x,bounds.y+block.rect.y,block.rect.w,block.rect.h)
@@ -212,11 +268,16 @@ def reconcile_zone_blocks(engine, state, bounds, blocks):
             for segment in list(other['scene'].segments.values()):
                 old_rect = Rect(other_bounds.x+segment.rect.x,other_bounds.y+segment.rect.y,segment.rect.w,segment.rect.h)
                 same = same_place_text(block.text, absolute, segment.text, old_rect)
-                if contained_text(block.text,absolute,segment.text,old_rect) or (
+                if piece_of(block.text, absolute, segment.block, old_rect, segment.line_height) or (
                         same and len(block.text) <= len(segment.text) + 3):
                     duplicate = True
+                    # Shown here before the other unit had it all? Then it goes.
+                    for own in list(state['scene'].segments.values()):
+                        r = own.rect
+                        if same_place_text(own.text, Rect(bounds.x + r.x, bounds.y + r.y, r.w, r.h), block.text, absolute):
+                            engine._retire_segment(state, own.id)
                     break
-                if contained_text(segment.text,old_rect,block.text,absolute) or same:
+                if piece_of(segment.text, old_rect, block, absolute, first_line_height(block)) or same:
                     engine._retire_segment(other, segment.id)
             if duplicate: break
         if not duplicate: kept.append(block)
@@ -240,11 +301,13 @@ def keep_unchanged_watch_lines(scene, blocks, image, np, verified=None):
             repeated = (key and segment.shown_key.rstrip(',;:') == key
                         and block.rect.overlap(reference) >= .25)
             overlap = block.rect.intersect(reference)
-            fragment = (key and key != old and key in old
+            fragment = (key and key != old and (key in old or partial_reread(old, key))
                         and overlap.w * overlap.h >= block.rect.w * block.rect.h * .72
                         and abs(block.rect.y - reference.y) <= max(3, reference.h * .4))
             if not (repeated or fragment):
                 continue
+            if repeated and block.icons and not segment.block.icons:
+                continue  # The same words, but only this read saw their icon.
             if segment.id not in unchanged:
                 current = crop(image, segment.rect)
                 unchanged[segment.id] = (current is not None and segment.pixels is not None
@@ -255,6 +318,12 @@ def keep_unchanged_watch_lines(scene, blocks, image, np, verified=None):
                     actual = crop(image, source)
                     unchanged[segment.id] = (actual is not None and np.array_equal(
                         _gray(actual), pixels[row:row + source.h, source.x:source.right]))
+                if not unchanged[segment.id] and current is not None and believable(segment.text):
+                    # A cut-short read over moving scenery: every letter of the
+                    # longer line is still there, so the longer line stands.
+                    gray = _gray(current)
+                    unchanged[segment.id] = (background_moves(segment.pixels, gray, segment.line_height)
+                                             and segment.remains(image))
             if unchanged[segment.id]:
                 old_block = segment.block
                 if old_block.rect != segment.rect:
@@ -345,7 +414,10 @@ class Engine(QObject):
         winrt.runtime.init_apartment(winrt.runtime.ApartmentType.MULTI_THREADED)
         asyncio.set_event_loop(self.loop)
         self.capture = CaptureService()
+        self.screen_changed = asyncio.Event()
+        self.changes = ScreenChanges(lambda: self.loop.call_soon_threadsafe(self.screen_changed.set))
         self.preview_capture = PreviewCaptureService()
+        self.preview_capture.changes = self.changes
         self.ocr = None
         self.ocr_lock = asyncio.Lock()
         from .offline import TranslationProvider
@@ -367,6 +439,7 @@ class Engine(QObject):
         try:
             self.loop.run_forever()
         finally:
+            self.changes.stop()
             self.capture.close()
             self.preview_capture.close()
             winrt.runtime.uninit_apartment()
@@ -387,25 +460,48 @@ class Engine(QObject):
             if isinstance(result, Exception):
                 log.debug("Startup preparation for %s failed (%s)", component, type(result).__name__)
 
+    def change_languages(self):
+        """Load the reader and model for the newly chosen direction."""
+        return self._submit(self._change_languages())
+
+    async def _change_languages(self):
+        self.anchors.items.clear()
+        await self._prepare()
+        await self.provider.release_unused()
+
     async def _prepare_ocr(self):
         import cv2
         import numpy as np
 
         async with self.ocr_lock:
-            if self.ocr is None:
+            if self.ocr is None or getattr(self, 'ocr_source', None) != source_of(self.settings):
                 sample = np.full((42, 180, 3), 255, dtype=np.uint8)
                 cv2.putText(sample, 'Arabic Lens', (8, 28), cv2.FONT_HERSHEY_SIMPLEX, .65, (0, 0, 0), 1)
-                await self._get_ocr().provider.recognize(sample)
+                provider = self._get_ocr().provider
+                await provider.recognize(sample)
+                if hasattr(provider, 'recognize_moving'):
+                    # Ready before the first game or video, not during it.
+                    await provider.recognize_moving(sample)
 
     def _get_ocr(self):
-        if self.ocr is None:
-            self.ocr = OcrService(WindowsOcrProvider(), TextFilterService(self.settings))
+        language = source_of(self.settings)
+        if self.ocr is None or getattr(self, 'ocr_source', language) != language:
+            if language == 'ar':
+                from .bundled_reader import ArabicOcrProvider
+                provider = ArabicOcrProvider()
+            else:
+                provider = WindowsOcrProvider()
+            self.ocr = OcrService(provider, TextFilterService(self.settings))
+            self.ocr_source = language
         return self.ocr
 
     def translate_ignore_label(self, text):
         self._submit(self._translate_ignore_label(text))
 
     async def _translate_ignore_label(self, text):
+        if source_of(self.settings) == 'ar':
+            self.ignore_translated.emit(text, '')  # The loaded model reads Arabic.
+            return
         try:
             arabic, _ = await self.translator.translate(text)
             self.ignore_translated.emit(text, arabic)
@@ -455,9 +551,12 @@ class Engine(QObject):
         self.watch_cleared.emit()
         self.watch_changed.emit(enabled)
         if enabled:
+            self.changes.start()
             self.watcher = asyncio.create_task(self._watch_loop())
             if self.fast_watch_removal:
                 self.retire_probe = asyncio.create_task(self._probe_watch_sources())
+        else:
+            self.changes.stop()
 
     def _cancel_jobs(self):
         for task in self.jobs.values():
@@ -474,6 +573,10 @@ class Engine(QObject):
                     self.zone_states.clear()
                     frame_generation = self.generation
                 active = active_window(False if self.settings.watch_fullscreen else self.settings.active_only)
+                if active:
+                    self.unfocused_since = None
+                elif self.settings.watch_fullscreen:
+                    active = Engine._screen_without_focus(self, started)
                 if active and self.app_blocks.blocked(active[0]):
                     # An explicit app exclusion is different from a transient
                     # focus gap. Stop that Watch context and its jobs without
@@ -516,7 +619,7 @@ class Engine(QObject):
                     self._drop_watch_anchors()
                     frame_generation = self.generation
                 if active and not (self.manual and not self.manual.done()):
-                    scan_plan = []
+                    scan_plan, outer = [], {}
                     index = 0
                     tiled = any(zone.w >= 1200 and zone.h >= 650 for zone in zones)
                     for bounds in zones:
@@ -528,7 +631,8 @@ class Engine(QObject):
                                 index += sum(1 for _ in whole_screen_tiles(bounds, (180, 320)))
                                 continue
                             for core, padded, (x0,y0,x1,y1) in whole_screen_tiles(bounds,overview.shape):
-                                scan_plan.append((index,padded,overview[y0:y1,x0:x1],core,True))
+                                scan_plan.append((index,Engine._reach(self,index,padded),overview[y0:y1,x0:x1],core,True))
+                                outer[index] = bounds
                                 index += 1
                         else:
                             scan_plan.append((index,bounds,None,None,len(zones)>1 or tiled))
@@ -540,9 +644,14 @@ class Engine(QObject):
                     scan_plan = scan_plan[cursor:] + scan_plan[:cursor]
                     if self.fast_watch and self.settings.provider == 'Built-in offline':
                         scan_plan.sort(key=lambda entry: Engine._watch_scan_priority(self.zone_states, entry, np))
-                    for index,bounds,preview,core,multiple in scan_plan:
+                    waiting, again = list(scan_plan), list(scan_plan)
+                    while waiting:
                         if not self.watch or frame_generation != self.generation:
                             break
+                        entry = Engine._next_scan(self.zone_states, waiting, again, time.monotonic())
+                        index,bounds,preview,core,multiple = entry
+                        if core is not None:  # Another tile may have widened it by now.
+                            bounds = self.zone_states.get(index, {}).get('reach') or bounds
                         owner = active[0]
                         if configured:
                             # A drawn area belongs to the window visible beneath
@@ -552,7 +661,7 @@ class Engine(QObject):
                                 owner = beneath[0]
                         try:
                             await self._scan_zone(index,bounds,owner,active[2],np,started,
-                                preview=preview,core=core,multiple=multiple)
+                                preview=preview,core=core,multiple=multiple,outer=outer.get(index))
                         except OSError:
                             # Retry this unit next tick. Keep Watch and the other
                             # units running through a temporary capture failure.
@@ -561,7 +670,9 @@ class Engine(QObject):
                                 state['preview'] = None
                 fast_watch = self.fast_watch and self.settings.provider == 'Built-in offline' and self.settings.scan_ms == 500
                 interval = 100 if fast_watch else min(self.settings.scan_ms, 250)
-                await asyncio.sleep(max(.05, interval / 1000 - (time.monotonic() - started)))
+                if Engine._calm(self, zones, 5):
+                    interval = max(interval, 300)  # A change still ends the wait at once.
+                await Engine._until_next_look(self, max(.05, interval / 1000 - (time.monotonic() - started)), zones, started)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -572,6 +683,20 @@ class Engine(QObject):
             self.watch_cleared.emit()
             self.watch_changed.emit(False)
 
+    def _screen_without_focus(self, now):
+        """Full-screen Watch goes on once nothing has had the focus for a second."""
+        if not unfocused():  # Our own window is in front.
+            self.unfocused_since = None
+            return None
+        if getattr(self, 'unfocused_since', None) is None:
+            self.unfocused_since = now
+        if now - self.unfocused_since < 1:
+            return None
+        context = self.context
+        screen = context[1][0] if context and context[0] and context[1] else monitor_rect()
+        beneath = window_at_rect(screen)  # An excluded app stays excluded.
+        return beneath[0] if beneath else 0, screen, ''
+
     @staticmethod
     def _watch_scan_priority(states, entry, np):
         index, _bounds, preview, _core, _multiple = entry
@@ -580,10 +705,26 @@ class Engine(QObject):
         if state.get('urgent_ocr'):
             return 0
         if prior is not None and preview is not None:
-            pixels = np.count_nonzero(np.any(np.abs(preview.astype(np.int16) - prior) > 12, axis=2))
+            pixels = np.count_nonzero(different(preview, prior, 12))
             if 8 <= pixels <= preview.shape[0] * preview.shape[1] * .18:
                 return 1
         return 2
+
+    @staticmethod
+    def _next_scan(states, waiting, again, now):
+        """The next unit of this round. One where text was just seen to come or
+        go need not wait for the others, not even if it had its turn already."""
+        due = lambda entry: (states.get(entry[0], {}).get('urgent_ocr')
+                             and now - states[entry[0]].get('last_ocr', 0) >= .16)
+        for queue in (waiting, again):
+            entry = next((entry for entry in queue if due(entry)), None)
+            if entry is not None:
+                if queue is again:
+                    again.remove(entry)
+                else:
+                    waiting.remove(entry)
+                return entry
+        return waiting.pop(0)
 
     def _masked(self, image, bounds):
         """Hide our own capture-visible overlays from a capture (rare fallback)."""
@@ -593,7 +734,7 @@ class Engine(QObject):
         return image, fill_own_overlays(image, bounds, rects)
 
     async def _scan_ocr_zone(self, index, bounds, hwnd, title, np, started,
-            preview=None, core=None, multiple=None):
+            preview=None, core=None, multiple=None, outer=None):
         """Keep one Watch unit's on-screen text and Arabic overlays in sync.
 
         A cheap preview detects pixel changes. Changed areas, widened to whole
@@ -610,8 +751,11 @@ class Engine(QObject):
             'scene': TextScene('watch-' + namespace)})
         scene = state['scene']
         state['namespace'] = namespace
+        if state.get('bounds', bounds) != bounds:
+            Engine._rebase(self, state, state['bounds'], bounds)
         state['bounds'] = bounds
         state['core'] = core
+        state['outer'] = outer
         if preview is None:
             preview = self.preview_capture.capture(bounds)
         preview, _ = self._masked(preview.copy(), bounds)
@@ -623,19 +767,25 @@ class Engine(QObject):
         local_change = False
         changed = first_frame
         if not first_frame:
-            difference = np.abs(preview.astype(np.int16) - previous_preview)
-            pixels = np.count_nonzero(np.any(difference > 12, axis=2))
+            pixels = np.count_nonzero(different(preview, previous_preview, 12))
             changed = pixels >= changed_pixels
             local_change = changed and pixels <= preview.shape[0] * preview.shape[1] * .18
             # A few strong pixels can be the final characters after an edit.
             # Weak noise still needs the ordinary full-preview threshold.
             if (not changed and now - state.get('last_visual_change', float('-inf')) < .75
                     and any(segment.line_height <= 12 for segment in scene.segments.values())):
-                changed = np.count_nonzero(np.any(difference > 32, axis=2)) >= 4
+                changed = np.count_nonzero(different(preview, previous_preview, 32)) >= 4
+        if changed and not first_frame and not local_change:
+            # Most of the area keeps changing: a game or video, not a page
+            # that scrolled once. Its text goes to the bundled reader.
+            if now - state.get('scenery_at', float('-inf')) > .7:
+                state['scenery_from'] = now
+            state['scenery_at'] = now
         if changed:
             image = self.capture.capture(bounds).copy()
             image, state['protected'] = self._masked(image, bounds)
-            state['preview'] = preview.astype(np.int16)
+            state['preview'] = preview.copy()
+            state['earlier'] = state.get('image')
             state['verify_count'] = 0
             state['image'] = image
             if self.settings.overlay.follow_content:
@@ -675,6 +825,20 @@ class Engine(QObject):
             or now - state.get('last_change', now) >= .16
             or now - state.get('last_ocr', now) >= video_cadence
             or (state.get('urgent_ocr') and now - state.get('last_ocr', 0) >= .16))
+        if self.fast_watch and pending and changed and not first_frame and not state.get('urgent_ocr'):
+            # Moving scenery: read when text appears or a known line changes,
+            # not on every pass. A slow regular read remains the safety net.
+            since = now - state.get('last_ocr', now)
+            if not read_now and since >= .12:
+                read_now = self._watch_text_changed(state)
+            elif read_now and fast_tile and not local_change and since < .9:
+                read_now = self._watch_text_changed(state)
+        elif (self.fast_watch and read_now and fast_tile and not changed and not first_frame
+                and not state.get('urgent_ocr') and now - state.get('last_ocr', 0) < 1.5):
+            # Slowly drifting scenery pauses constantly. Right after a read,
+            # only strokes that are on screen now and not yet known need another.
+            fresh, _ = self._masked(self.capture.capture(bounds).copy(), bounds)
+            read_now = self._watch_text_changed(state, fresh)
         if read_now:
             state['audit_at'] = now
             state['fast_ocr'] = fast_tile and changed
@@ -691,6 +855,25 @@ class Engine(QObject):
                 for s in scene.segments.values()],
                 'scan_ms': round((time.monotonic() - started)*1000)})
 
+    @staticmethod
+    def _watch_text_changed(state, latest=None):
+        from .scene import _gray, crop
+        image, scene = state['image'], state['scene']
+        earlier = state.get('earlier')
+        if latest is not None:
+            earlier, image = image, latest
+        known = []
+        for segment in scene.segments.values():
+            if numbers(segment.text) or not believable(segment.text):
+                return True  # Digits can change without disturbing the strokes much.
+            current = _gray(crop(image, segment.rect))
+            if not (segment.pixels is not None and current is not None and current.shape == segment.pixels.shape
+                    and (VisualAnchors.identical(current, segment.pixels)
+                         or segment.remains(image))):
+                return True
+            known.append(segment.rect)
+        return text_appeared(earlier, image, known + state.get('ocr_lines', []))
+
     def _audit_scene(self, state, bounds, now):
         from .scene import _gray, blank, crop, locate
         scene = state['scene']
@@ -704,9 +887,11 @@ class Engine(QObject):
                    for p in protected):
                 continue
             current = _gray(crop(image, segment.rect))
-            if current is not None and not blank(current) and VisualAnchors.identical(current, segment.pixels):
-                continue
-            if locate(segment, image) is not None:
+            if (current is not None and not blank(current) and VisualAnchors.identical(current, segment.pixels)
+                    and segment.icons_remain(image, still=True)):
+                continue  # (One changed button is too little to notice in a long line.)
+            found = locate(segment, image)
+            if found is not None and (found != segment.rect or not segment.block.icons):
                 continue  # Same words, moved: anchors/next read handle it.
             stale.append(Rect(bounds.x, bounds.y + segment.rect.y - 6, bounds.w, segment.rect.h + 12).intersect(bounds))
         state['audit_at'] = now
@@ -730,7 +915,7 @@ class Engine(QObject):
             before = image[absolute.y - bounds.y:absolute.bottom - bounds.y, absolute.x - bounds.x:absolute.right - bounds.x]
             if before.shape != current.shape:
                 continue
-            if np.count_nonzero(np.any(np.abs(current.astype(np.int16) - before.astype(np.int16)) > 24, axis=2)) > 4:
+            if np.count_nonzero(different(current, before, 24)) > 4:
                 image[absolute.y - bounds.y:absolute.bottom - bounds.y, absolute.x - bounds.x:absolute.right - bounds.x] = current
                 changed.append(absolute)
         if changed:
@@ -763,6 +948,11 @@ class Engine(QObject):
                     on_screen = crop(gray, rect)
                     if on_screen is not None and VisualAnchors.identical(on_screen, glyphs):
                         continue
+                    if words_remain(glyphs, on_screen, segment.line_height) or segment.remains(gray):
+                        verified.pop(identifier, None)  # Same words, new scenery behind them.
+                        continue
+                    if Engine._drift(self, state, bounds, segment, gray):
+                        continue
                     # This overlay was published against exact source pixels.
                     # Leave ordinary OCR reconciliation to recognize any edit.
                     segment.shown_key = segment.shown_source = ''
@@ -788,6 +978,90 @@ class Engine(QObject):
             segment.rect = Rect(new.x - bounds.x, new.y - bounds.y, segment.rect.w, segment.rect.h)
             self.source_moved.emit(key, new)
 
+    def _drift(self, state, bounds, segment, gray):
+        """Take an overlay along with words that slide over the screen."""
+        now = time.monotonic()
+        if not getattr(self, 'fast_watch', False) or now - state.get('scenery_at', float('-inf')) > 2:
+            return False  # Pages scroll; VisualAnchors follows those exactly.
+        place = segment.drifted(gray)
+        if place is None:
+            return False
+        if place != segment.rect:
+            segment.slide(place, gray, now)
+            state.get('verified_rows', {}).pop(segment.id, None)
+            absolute = Rect(bounds.x + place.x, bounds.y + place.y, place.w, place.h)
+            anchor = self.anchors.items.get(segment.id)
+            if anchor:
+                anchor.rect, anchor.pixels = absolute, segment.pixels
+            if segment.shown_key:
+                self.source_moved.emit(segment.id, absolute)
+        return True
+
+    def _calm(self, zones, seconds):
+        """Windows reported no change in any of these areas for that long."""
+        changes, since = getattr(self, 'changes', None), time.monotonic() - seconds
+        return changes is not None and bool(zones) and all(changes.quiet(zone, since) for zone in zones)
+
+    async def _until_next_look(self, seconds, zones, started):
+        """Wait for the next look, or until something changes on a still screen."""
+        changes, until = getattr(self, 'changes', None), time.monotonic() + seconds
+        if changes is None or not zones or not all(changes.quiet(zone, started - .15) for zone in zones):
+            await asyncio.sleep(seconds)  # A video or game: look on the clock.
+            return
+        while (left := until - time.monotonic()) > 0:
+            self.screen_changed.clear()
+            try:
+                await asyncio.wait_for(self.screen_changed.wait(), left)
+            except asyncio.TimeoutError:
+                return
+            if not all(changes.quiet(zone, started) for zone in zones):
+                return
+
+    def _watch_empty_rows(self, now):
+        """Look for the next subtitle where the last one stood.
+
+        In a film every part of the picture changes all the time, and a round of
+        reading them all takes half a second. The next subtitle almost always
+        comes at the place of the last one, so that row is looked at more often.
+        """
+        states = [state for state in self.zone_states.values() if 'scene' in state and state.get('core')]
+        if not any(now - state.get('scenery_at', float('-inf')) < 2 for state in states):
+            return
+        for state in states:
+            bounds, segments, rows = state['bounds'], state['scene'].segments, state.setdefault('text_rows', {})
+            for segment in segments.values():
+                if segment.shown_key and ' ' in segment.key:
+                    rows[segment.id] = (bounds.y + segment.rect.y, segment.rect.h, segment.line_height, now)
+            empty = None
+            for identifier, (y, h, line, seen) in list(rows.items()):
+                if now - seen > 15:
+                    rows.pop(identifier)
+                elif identifier not in segments and not any(
+                        s.rect.y < y + h - bounds.y and y - bounds.y < s.rect.bottom for s in segments.values()):
+                    empty = max(empty or (seen, y, h, line), (seen, y, h, line))
+            if empty is None or state.get('urgent_ocr'):
+                state.pop('row_looks', None)
+                continue
+            _, y, h, line = empty
+            row = Rect(bounds.x, y - line // 2, bounds.w, h + line).intersect(bounds)
+            try:
+                frame, protected = self._masked(self.capture.capture(row).copy(), row)
+            except OSError:
+                continue
+            looks = [look for look in state.get('row_looks', []) if look[0] == row]
+            state['row_looks'] = looks[-1:] + [(row, frame)]
+            if protected or len(looks) < 2 or not text_appeared(looks[1][1], frame, before=looks[0][1]):
+                continue
+            if now - state.get('last_ocr', 0) < .16:
+                state['row_looks'] = looks  # Too soon after the last read; look again.
+                continue
+            try:
+                state['image'] = self._masked(self.capture.capture(bounds).copy(), bounds)[0]
+            except OSError:
+                continue
+            state['pending_dirty'] = merge_dirty_rects(state.get('pending_dirty', []) + [row], bounds)
+            state['urgent_ocr'] = True
+
     async def _probe_watch_sources(self):
         """Confirm strong changes to visible text without waiting for OCR."""
         import numpy as np
@@ -798,17 +1072,28 @@ class Engine(QObject):
         cursor = 0
         while self.watch:
             await asyncio.sleep(.045)
+            Engine._watch_empty_rows(self, time.monotonic())
             zones = [state for state in self.zone_states.values()
-                     if state['bounds'].w * state['bounds'].h <= 1_000_000
+                     if state['bounds'].w * state['bounds'].h <= 1_100_000
                      and not state.get('protected')
                      and any(s.shown_key for s in state['scene'].segments.values())]
             if not zones:
                 suspects.clear()
                 previews.clear()
                 continue
+            # Every overlay has been checked several times since the screen last
+            # changed: wait for the next change, looking twice a second anyway.
+            areas = [zone['bounds'] for zone in zones]
+            if not suspects and Engine._calm(self, areas, 1 + .15 * len(zones)):
+                await Engine._until_next_look(self, .45, areas, time.monotonic())
+                if not self.watch:
+                    return
             live_scenes = {zone['scene'] for zone in zones}
             previews = {scene: image for scene, image in previews.items() if scene in live_scenes}
-            state = zones[cursor % len(zones)]
+            sliding = [zone for zone in zones if any(time.monotonic() - s.followed < .6
+                                                     for s in zone['scene'].segments.values())]
+            # Words on the move get every other look, so their overlay glides.
+            state = sliding[cursor // 2 % len(sliding)] if sliding and cursor % 2 else zones[cursor // (2 if sliding else 1) % len(zones)]
             cursor += 1
             bounds, scene = state['bounds'], state['scene']
             previous = {item for item in suspects if item[0] is scene}
@@ -838,6 +1123,8 @@ class Engine(QObject):
                     continue
                 if segment.block.standalone and same_bright_strokes(segment.pixels, current):
                     continue
+                if segment.remains(gray) or Engine._drift(self, state, bounds, segment, gray):
+                    continue
                 evidence = state.get('verified_rows', {}).get(segment.id)
                 original = segment.pixels
                 if evidence:
@@ -864,6 +1151,177 @@ class Engine(QObject):
                 state['pending_dirty'] = merge_dirty_rects(state.get('pending_dirty', []) + [row], bounds)
                 state['image'] = frame
                 state['urgent_ocr'] = True
+
+    def _reach(self, index, padded):
+        """The capture area of a tile: wider while it holds a line that is."""
+        state = self.zone_states.get(index) or {}
+        reach, bounds = state.get('reach'), state.get('bounds')
+        if reach is None:
+            return padded
+        now = time.monotonic()
+        if any(bounds.x + s.rect.x < padded.x or bounds.x + s.rect.right > padded.right
+               for s in state['scene'].segments.values()):
+            state['reach_at'] = now
+        if now - state['reach_at'] > 20 or reach.intersect(padded) != padded:
+            state.pop('reach')
+            return padded
+        return reach
+
+    def _rebase(self, state, old, new):
+        """Carry a tile's text over to a wider or narrower capture area.
+
+        Everything in a scene counts from the corner of its area. Overlays stay
+        where they are; translations still under way start again.
+        """
+        dx, dy = old.x - new.x, old.y - new.y
+        move = lambda r: Rect(r.x + dx, r.y + dy, r.w, r.h)
+        for segment in state['scene'].segments.values():
+            if segment.pending_key:
+                self._cancel_segment(segment)
+            block = segment.block
+            segment.block = replace(block, rect=move(block.rect), container=move(block.container) if block.container else None,
+                                    icons=shifted(block.icons, dx, dy))
+            for attribute in ('_last_line', '_lines'):
+                if hasattr(block, attribute):
+                    setattr(segment.block, attribute, getattr(block, attribute))
+            if hasattr(block, '_offset'):
+                segment.block._offset = (block._offset[0] + dx, block._offset[1] + dy)
+            if segment.shown_icons == block.icons:
+                segment.shown_icons = segment.block.icons
+            segment.rect = move(segment.rect)
+            if segment.ink is not None:
+                segment.ink = (move(segment.ink[0]), segment.ink[1])
+            segment.votes = None
+        state['ocr_lines'] = [move(r) for r in state.get('ocr_lines', [])]
+        for name in ('verified_rows', 'ocr_rows', 'confirm_frame', 'last_dirty', 'earlier', 'verify_at'):
+            state.pop(name, None)
+        state['preview'] = state['image'] = None  # Read the new area in full.
+
+    @staticmethod
+    def _widen(state, span, line, now):
+        """Let this tile capture enough to read a line of that extent whole."""
+        area = state.get('reach') or state['bounds']
+        x, right = min(area.x, span.x - 2 * line), max(area.right, span.right + 2 * line)
+        reach = Rect(x, area.y, right - x, area.h).intersect(state['outer'])
+        if reach == state['bounds']:
+            return False
+        state['reach'], state['reach_at'] = reach, now
+        return True
+
+    async def _whole_rows(self, state, bounds, core, blocks, now):
+        """Leave out lines that this tile's edge cuts, and widen it for its own.
+
+        A subtitle may be wider than a tile with its margins. Every tile it
+        crosses sees a piece of it; the one with the middle of the line shows it.
+        """
+        from .scene import first_line_height, text_related
+        from .text import normalize
+        outer, kept = state['outer'], []
+        rows = [row for row in state.get('cut_rows', []) if now < row[3] + 10]
+        known = [row for row in rows if now < row[3]]
+        passed_on = [row for row in rows if now >= row[3] and row[2] == 'other']
+        for block in blocks:
+            r, line = block.rect, first_line_height(block)
+            edge = 5 * line  # A reader may leave out the word that is cut.
+            if not (r.x <= edge and bounds.x > outer.x or bounds.w - r.right <= edge and bounds.right < outer.right):
+                kept.append(block)
+                continue
+            key, span = normalize(block.text), None
+            here = Rect(bounds.x + r.x, bounds.y + r.y, r.w, r.h)
+            row = next((row for row in known if abs(row[1].y - here.y) <= line and text_related(row[0], key)
+                        and (row[2] != 'whole' or max(abs(row[1].x - here.x), abs(row[1].right - here.right)) <= line)), None)
+            if row is None:
+                area = Rect(outer.x, bounds.y + r.y - line, outer.w, r.h + 2 * line).intersect(outer)
+                moment, seen_area, found = getattr(self, 'last_row', (float('-inf'), area, []))
+                if not (time.monotonic() - moment < .3 and seen_area.w == area.w and seen_area.intersect(area).h >= .8 * area.h
+                        and any(text_related(normalize(b.text), key) for b in found)):
+                    # (The tile beside this one may just have read the same row.)
+                    try:
+                        async with self.ocr_lock:
+                            frame, _ = self._masked(self.capture.capture(area).copy(), area)
+                            moving = self.fast_watch and now - state.get('scenery_at', float('-inf')) < 2
+                            found = await (self._get_ocr().read(frame, moving=True, scale=1.0) if moving
+                                           else self._get_ocr().read(frame, audit=False))
+                    except (OSError, RuntimeError):
+                        found = []
+                    seen_area, self.last_row = area, (time.monotonic(), area, found)
+                spans = [Rect(seen_area.x + b.rect.x, seen_area.y + b.rect.y, b.rect.w, b.rect.h) for b in found]
+                spans = [b for b in spans if b.intersect(here).w >= .9 * r.w and b.intersect(here).h >= .5 * min(r.h, b.h)]
+                span = max(spans, key=lambda b: b.w, default=None)
+                if span is None or span.w <= r.w + max(8, line):
+                    verdict = 'whole'  # It merely ends beside the edge, or cannot be read better.
+                elif core.x <= span.x + span.w // 2 < core.right:
+                    verdict = 'own'
+                elif (any(text_related(old[0], key) and abs(old[1].y - here.y) <= line for old in passed_on)
+                        and not Engine._shown_elsewhere(self, state, here)):
+                    verdict = 'whole'  # The tile with the middle never came to show it.
+                else:
+                    verdict = 'other'
+                    for owner in self.zone_states.values():  # It need not find out by itself.
+                        area = owner.get('core')
+                        if (owner is not state and area and owner.get('outer') == outer and area.x <= span.x + span.w // 2 < area.right
+                                and area.y <= here.y + here.h // 2 < area.bottom):
+                            Engine._widen(owner, span, line, now)
+                            Engine._read_soon(self, state, owner, span, line)
+                row = (key, here, verdict, now + (20 if verdict == 'whole' else 3))
+                known.append(row)
+            if row[2] == 'whole':
+                kept.append(block)
+            elif span is not None and row[2] == 'own':
+                state['widened'] = Engine._widen(state, span, line, now)
+                known.remove(row)
+        state['cut_rows'] = known + passed_on
+        return kept
+
+    def _tell_owner(self, state, here, now):
+        """This tile's margin shows new words that a neighbour has yet to read."""
+        x, y = here.x + here.w // 2, here.y + here.h // 2
+        for owner in self.zone_states.values():
+            area = owner.get('core')
+            if (owner is state or not area or not (area.x <= x < area.right and area.y <= y < area.bottom)
+                    or owner.get('urgent_ocr') or owner.get('last_ocr', now) >= now or now < owner.get('told_at', 0)):
+                continue
+            owner['told_at'] = now + .8
+            Engine._read_soon(self, state, owner, here, here.h)
+
+    def _read_soon(self, state, owner, span, line):
+        """Have the tile with the middle of a line read it now, not next round."""
+        if Engine._shown_elsewhere(self, state, span):
+            return
+        area = owner['bounds']
+        row = Rect(area.x, span.y - line, area.w, span.h + 2 * line).intersect(area)
+        try:
+            owner['image'] = self._masked(self.capture.capture(area).copy(), area)[0]
+        except OSError:
+            return
+        owner['pending_dirty'] = merge_dirty_rects(owner.get('pending_dirty', []) + [row], area)
+        owner['urgent_ocr'] = True
+
+    def _shown_elsewhere(self, state, here):
+        """Another tile has text that covers this place on the screen."""
+        for other in self.zone_states.values():
+            if other is state or 'bounds' not in other or 'scene' not in other:
+                continue
+            corner = other['bounds']
+            for segment in other['scene'].segments.values():
+                r = segment.rect
+                both = Rect(corner.x + r.x, corner.y + r.y, r.w, r.h).intersect(here)
+                if both.w >= .8 * here.w and both.h >= .5 * min(here.h, r.h):
+                    return True
+        return False
+
+    def _film(self, state, now):
+        """Much of this screen is a moving picture: a game or a film.
+
+        Its calmer corners go to the bundled reader too. The thorough reading
+        meant for still pages takes up to .4 s, and all other tiles wait.
+        """
+        tiles = [s for s in self.zone_states.values() if s.get('outer') == state.get('outer') and s.get('core')]
+        moving = [s['scenery_at'] - s['scenery_from'] for s in tiles if now - s.get('scenery_at', float('-inf')) < 2]
+        many = lambda seconds: sum(lasted >= seconds for lasted in moving) * 3 >= len(tiles) > 1
+        if many(1.5):
+            self.film_until = now + 5  # A calm shot may follow.
+        return self.fast_watch and (many(SCENERY) or now < getattr(self, 'film_until', 0))
 
     async def _read_scene(self, state, bounds, core, np, now, hwnd=None):
         """OCR the accumulated changed strips of one unit and reconcile."""
@@ -895,7 +1353,12 @@ class Engine(QObject):
                 continue
             async with self.ocr_lock:
                 ocr = self._get_ocr()
-                recognized = await (ocr.read(crop_image, audit=False) if fast else ocr.read(crop_image))
+                scenery = self.fast_watch and now - state.get('scenery_at', float('-inf')) < 2
+                if (scenery and (fast or state['scenery_at'] - state['scenery_from'] >= SCENERY)
+                        or core is not None and Engine._film(self, state, now)):
+                    recognized = await ocr.read(crop_image, moving=True, scale=.67 if fast else 1.0)
+                else:
+                    recognized = await (ocr.read(crop_image, audit=False) if fast else ocr.read(crop_image))
                 # Every OCR'd item, including values deliberately left
                 # untranslated ("85 / 100"), so overlays never cover them.
                 seen_lines += [Rect(ox + l.rect.x, oy + l.rect.y, l.rect.w, l.rect.h)
@@ -905,7 +1368,8 @@ class Engine(QObject):
                 moved = replace(block,
                     rect=Rect(ox + block.rect.x, oy + block.rect.y, block.rect.w, block.rect.h),
                     container=Rect(ox + block.container.x, oy + block.container.y,
-                        block.container.w, block.container.h) if block.container else None)
+                        block.container.w, block.container.h) if block.container else None,
+                    icons=shifted(block.icons, ox, oy))
                 for attribute in ('_last_line', '_lines'):
                     if hasattr(block, attribute):
                         setattr(moved, attribute, getattr(block, attribute))
@@ -914,6 +1378,9 @@ class Engine(QObject):
                 center_y = bounds.y + moved.rect.y + moved.rect.h // 2
                 if core is not None and not (core.x <= center_x < core.right
                         and core.y <= center_y < core.bottom):
+                    if fast and ' ' in moved.text.strip():
+                        Engine._tell_owner(self, state, Rect(bounds.x + moved.rect.x, bounds.y + moved.rect.y,
+                                                             moved.rect.w, moved.rect.h), now)
                     continue
                 if any(normalize(old.text) == normalize(moved.text)
                         and old.rect.overlap(moved.rect) > .65 for old in blocks):
@@ -921,7 +1388,10 @@ class Engine(QObject):
                 blocks.append(moved)
         state['ocr_lines'] = [r for r in state.get('ocr_lines', [])
             if not any(r.intersect(a).w * r.intersect(a).h >= r.w * r.h * .5 for a in areas)] + seen_lines
+        blocks = scene.rejoined(blocks)
         blocks = reconcile_zone_blocks(self, state, bounds, blocks)
+        if core is not None and state.get('outer'):
+            blocks = await Engine._whole_rows(self, state, bounds, core, blocks, now)
         blocks = scene.split_by_history(blocks)
         blocks = keep_unchanged_watch_lines(scene, blocks, image, np, state.get('verified_rows'))
         added, updated, moved_ids, removed, replaced = scene.reconcile(
@@ -949,13 +1419,25 @@ class Engine(QObject):
                 segment.shown_key = segment.shown_source = ''
             self.anchors.items.pop(segment_id, None)
             self.removed.emit(segment_id)
+        latest = None
         for segment_id in moved_ids:
             segment = scene.segments.get(segment_id)
             if segment is not None and segment.shown_key:
+                if time.monotonic() - segment.followed < 1:
+                    # The picture just read is older than the last look at
+                    # these sliding words: go to where they are by now.
+                    if latest is None:
+                        latest = _gray_frame(self, bounds)
+                    if latest is not None and Engine._drift(self, state, bounds, segment, latest):
+                        continue
                 rect = Rect(bounds.x + segment.rect.x, bounds.y + segment.rect.y, segment.rect.w, segment.rect.h)
                 anchor = self.anchors.items.get(segment_id)
                 if anchor:
+                    # Its sample must come from the same place, or the next
+                    # look finds the old sample and moves the overlay back.
                     anchor.rect = rect
+                    if segment.pixels is not None and segment.pixels.size:
+                        anchor.pixels = segment.pixels
                 self.source_moved.emit(segment_id, rect)
         if self.settings.show_translation_boxes:
             source_window = window_identity(hwnd) if hwnd else None
@@ -970,8 +1452,11 @@ class Engine(QObject):
         if (self.fast_watch and self.settings.provider == 'Built-in offline'
                 and self.settings.stability_ms == 400 and time.monotonic() >= self.backoff):
             self._schedule_scene(state, bounds, title=self.context_title(hwnd), hwnd=hwnd,
-                                 now=now, early_ids=set(added + replaced + (updated if self.fast_watch_removal else [])),
-                                 subtitle=urgent or (core is None and bounds.h <= 240 and bounds.w >= bounds.h * 2))
+                                 now=now, early_ids=set(added + replaced + (updated if self.fast_watch_removal else []))
+                                 | {segment.id for segment in scene.segments.values()
+                                    if segment.confirmed == now and not segment.is_shown and segment.agreed(now)},
+                                 subtitle=urgent or (core is None and bounds.h <= 240 and bounds.w >= bounds.h * 2),
+                                 fresh_ids=set(added + replaced))
 
     def context_title(self, hwnd):
         active = active_window()
@@ -992,7 +1477,7 @@ class Engine(QObject):
         self.anchors.items.pop(segment_id, None)
         self.removed.emit(segment_id)
 
-    def _schedule_scene(self, state, bounds, title, hwnd, now, early_ids=None, subtitle=False):
+    def _schedule_scene(self, state, bounds, title, hwnd, now, early_ids=None, subtitle=False, fresh_ids=()):
         scene = state['scene']
         base = max(.2, min(.8, self.settings.stability_ms / 1000))
         capacity = max(0, min(12, self.settings.max_regions) - len(self.jobs))
@@ -1004,12 +1489,13 @@ class Engine(QObject):
         else:
             ready = [segment for segment in scene.segments.values()
                      if segment.id in early_ids and not segment.pending_key
-                     and (not segment.shown_key or (self.fast_watch_removal
+                     and (not segment.shown_key or segment.key == segment.shown_key and not segment.is_shown or (self.fast_watch_removal
                          and segment.shown_key != segment.key
                          and not segment.shown_key.startswith(segment.key)
                          and not segment.key.startswith(segment.shown_key)))
                      and segment.retry_after <= now and '\n' not in segment.text
-                     and Engine._early_watch_text(segment, state['image'], subtitle, base)][:capacity]
+                     and (segment.agreed(now) or Engine._early_watch_text(segment, state['image'], subtitle, base, segment.id in fresh_ids)
+                          or swap_numbers(segment.shown_source, segment.shown_arabic, segment.text))][:capacity]
         for segment in ready:
             reference = state.get('ocr_rows', {}).get(segment.id)
             evidence = (reference[1] if reference and reference[0] == segment.text
@@ -1028,23 +1514,28 @@ class Engine(QObject):
                 self.jobs.pop(key, None) if self.jobs.get(key) is completed else None)
 
     @staticmethod
-    def _early_watch_text(segment, image, subtitle, base):
+    def _early_watch_text(segment, image, subtitle, base, fresh=False):
         import re
         from .compact_text import has_dark_backing
         from .scene import settle_delay
 
         text = segment.text
-        if (subtitle or text.endswith(('.', '?', '!'))) and len(text.split()) >= 4:
+        if (subtitle or text.endswith(('.', '?', '!', '؟'))) and len(text.split()) >= 4:
+            return True
+        if fresh and believable(text):
+            # Typed lines start as a word or two; three words or a finished
+            # phrase appeared whole. A short label gets a longer second look.
             return True
         if segment.block.standalone and settle_delay(text, base) <= max(.5, base):
             return True
         # Names and compounds can be valid tooltips even if the dictionary
         # would classify their last word as unfinished typing.
-        return bool(re.fullmatch(r"[A-Za-z]{2,}(?:[ '-][A-Za-z]{2,}){0,4}[.!?]?", text)
+        return bool(re.fullmatch("[A-Za-z\u0621-\u064a]{2,}(?:[ '-][A-Za-z\u0621-\u064a]{2,}){0,4}[.!?؟]?", text)
                     and has_dark_backing(image, segment.rect))
 
     async def _translate_segment(self, state, segment, key, block, bounds, title, generation,
             source_window, image, evidence=None, early=False):
+        import numpy as np
         from .scene import similarity
         scene = state['scene']
         source = block.text[:6000]
@@ -1055,9 +1546,20 @@ class Engine(QObject):
                     or self.app_blocks.blocked(source_window[0])):
                 segment.pending_key = ''
                 return
-            arabic, cached = await Engine._translate_progress(self, source, segment.id, physical, source_window)
-            if early:
-                await asyncio.sleep(max(0, .10 - (time.monotonic() - start)))
+            # A running counter or clock keeps its wording: change the digits
+            # of the Arabic on screen at once instead of translating again.
+            swapped = (swap_numbers(segment.shown_source, segment.shown_arabic, source)
+                       if segment.shown_key and len(segment.shown_icons) == len(block.icons) else None)
+            arabic, cached = (swapped, True) if swapped else await Engine._translate_progress(
+                self, mark(source, block.icons), segment.id, physical, source_window)
+            if early and not swapped:
+                # A line that ends a sentence is complete. Anything else may
+                # still be being typed: look again a moment after it was read.
+                finished = source.rstrip().endswith(('.', '?', '!', '…', '؟')) and believable(source)
+                pause = .03 if finished else .10 if len(source.split()) >= 3 or block.standalone else .20
+                if segment.agreed(time.monotonic()):
+                    pause = 0
+                await asyncio.sleep(max(0, pause - (time.monotonic() - start)))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1082,7 +1584,20 @@ class Engine(QObject):
         if evidence is not None:
             if segment.text[:6000] != source:
                 return
-            confirmed = self._confirm_watch_row(state, bounds, evidence)
+            confirmed = None
+            if believable(source) and not numbers(source):
+                # The letters are intact, whatever moved behind them.
+                from .scene import _gray, crop
+                frame = Engine._confirm_frame(self, state, bounds)
+                rect, top, pixels = evidence
+                original = pixels[rect.y - top:rect.y - top + rect.h, max(0, rect.x):rect.right]
+                live = crop(_gray(frame), rect) if frame is not None else None
+                if live is not None and not np.array_equal(original, live) and words_remain(original, live, segment.line_height):
+                    confirmed = (rect, frame)
+                    evidence = None
+                    state.get('verified_rows', {}).pop(segment.id, None)
+            if confirmed is None:
+                confirmed = self._confirm_watch_row(state, bounds, evidence)
             if confirmed is None and block.standalone:
                 from .scene import _gray, crop
                 frame = state.get('confirm_frame', (0, None))[1]
@@ -1093,6 +1608,13 @@ class Engine(QObject):
                     if same_bright_strokes(original, crop(_gray(frame), rect)):
                         confirmed = (rect, frame)
                         evidence = None  # No exact row to use for scroll following.
+            if confirmed is None and segment.key == key and segment.agreed(time.monotonic()):
+                # The regular reads have already returned these words twice.
+                frame = state.get('image')
+                if frame is not None:
+                    confirmed = (segment.rect, frame)
+                    evidence = None
+                    state.get('verified_rows', {}).pop(segment.id, None)
             if confirmed is None:
                 segment.pending_key = key
                 try:
@@ -1100,6 +1622,8 @@ class Engine(QObject):
                 finally:
                     if segment.pending_key == key:
                         segment.pending_key = ''
+                if confirmed is None and segment.key == key and segment.agreed(time.monotonic()):
+                    confirmed = (segment.rect, state['image'])
                 if (confirmed is None or generation != self.generation
                         or scene.segments.get(segment.id) is not segment or segment.text[:6000] != source
                         or (source_window and not source_window_current(source_window))):
@@ -1121,10 +1645,15 @@ class Engine(QObject):
                 return
             if segment.shown_key and similarity(segment.shown_key, segment.key) >= similarity(key, segment.key):
                 return
-        self.store.record(source, arabic, title)
+        slid = False
+        if self.fast_watch and time.monotonic() - state.get('scenery_at', float('-inf')) < 2:
+            # The words may have slid on while they were being translated.
+            latest = _gray_frame(self, bounds)
+            slid = latest is not None and not segment.remains(latest) and Engine._drift(self, state, bounds, segment, latest)
+        self.store.record(source, plain(arabic), title)
         rect = Rect(bounds.x + segment.rect.x, bounds.y + segment.rect.y, segment.rect.w, segment.rect.h)
         result = Translation(segment.id, source, arabic, rect, title, cached,
-            round((time.monotonic() - start) * 1000))
+            round((time.monotonic() - start) * 1000), icons=block.icons)
         result.source_window = source_window
         # One font reads 12-16 px tall in OCR boxes depending on its letters;
         # use the typical height of similar lines so sizes match line to line.
@@ -1142,12 +1671,15 @@ class Engine(QObject):
         if self.settings.overlay.match_game:
             from .appearance import sample_cell_style
             result.style_hint = sample_cell_style(image, block)
-        segment.shown_key, segment.shown_source = key, source
+        segment.shown_key, segment.shown_source, segment.shown_arabic = key, source, arabic
+        segment.shown_icons = block.icons
         self.translated.emit(result)
         if self.settings.overlay.follow_content:
             current = image if verified_capture else state.get('image')
             if current is not None:
                 self.anchors.add(result, current, segment.rect, float('inf'), capture_bounds=bounds)
+                if slid and segment.id in self.anchors.items:
+                    self.anchors.items[segment.id].pixels = segment.pixels
         if self.settings.debug:
             self.diagnostics.emit({'text': source, 'normalized': key, 'confidence': 'not provided by Windows OCR',
                 'cached': cached, 'latency_ms': result.latency_ms, 'id': result.id})
@@ -1170,28 +1702,31 @@ class Engine(QObject):
                 frame, masked = self._masked(self.capture.capture(bounds).copy(), bounds)
                 if masked or not area.h:
                     return None
-                blocks = await self._get_ocr().read(crop(frame, area))
+                if time.monotonic() - state.get('scenery_at', float('-inf')) < 2 and self.fast_watch:
+                    blocks = await self._get_ocr().read(crop(frame, area), moving=True, scale=1.0)
+                else:
+                    blocks = await self._get_ocr().read(crop(frame, area))
         except (OSError, RuntimeError):
             return None
         for block in blocks:
             observed = Rect(block.rect.x + area.x, block.rect.y + area.y, block.rect.w, block.rect.h)
-            if observed.overlap(rect) >= .5 and normalize(block.text) == normalize(source):
+            seen, wanted = normalize(block.text), normalize(source)
+            if observed.overlap(rect) >= .5 and (seen == wanted or (believable(source) and same_line_reread(wanted, seen))):
                 return observed, frame
         # Finishing a tiny word can change too few pixels in the preview.
         # A fresh capture has just disproved the scheduled OCR result.
         if prior is not None and state.get('image') is prior and segment.line_height <= 12:
             before, after = crop(prior, area), crop(frame, area)
             if before is not None and after is not None and before.shape == after.shape:
-                changed = np.count_nonzero(np.any(np.abs(after.astype(np.int16) - before.astype(np.int16)) > 24, axis=2))
+                changed = np.count_nonzero(different(after, before, 24))
                 if changed > 4:
                     row = Rect(bounds.x + area.x, bounds.y + area.y, area.w, area.h)
                     state['image'] = frame
                     state['pending_dirty'] = merge_dirty_rects(state.get('pending_dirty', []) + [row], bounds)
         return None
 
-    def _confirm_watch_row(self, state, bounds, evidence):
-        """Accept the exact OCR source, including a row that scrolled intact."""
-        from .scene import _gray
+    def _confirm_frame(self, state, bounds):
+        """A capture taken just now, shared by lines finishing together."""
         try:
             now = time.monotonic()
             observed, frame = state.get('confirm_frame', (0, None))
@@ -1200,7 +1735,15 @@ class Engine(QObject):
                 if protected:
                     return None
                 state['confirm_frame'] = (now, frame)
+            return frame
         except OSError:
+            return None
+
+    def _confirm_watch_row(self, state, bounds, evidence):
+        """Accept the exact OCR source, including a row that scrolled intact."""
+        from .scene import _gray
+        frame = Engine._confirm_frame(self, state, bounds)
+        if frame is None:
             return None
         moved = Engine._find_watch_row(_gray(frame), evidence)
         return (moved, frame) if moved is not None else None
@@ -1225,9 +1768,14 @@ class Engine(QObject):
                 return None
         return Rect(rect.x, rect.y + y - top, rect.w, rect.h)
 
-    async def _scan_zone(self, index, bounds, hwnd, title, np, started, preview=None, core=None, multiple=None):
-        return await self._scan_ocr_zone(index, bounds, hwnd, title, np, started,
-            preview=preview, core=core, multiple=multiple)
+    async def _scan_zone(self, index, bounds, hwnd, title, np, started, preview=None, core=None, multiple=None, outer=None):
+        await self._scan_ocr_zone(index, bounds, hwnd, title, np, started,
+            preview=preview, core=core, multiple=multiple, outer=outer)
+        state = self.zone_states.get(index, {})
+        if state.pop('widened', False):
+            # A line reaches beyond this tile: read it whole at once.
+            await self._scan_ocr_zone(index, state['reach'], hwnd, title, np, started,
+                preview=preview, core=core, multiple=multiple, outer=outer)
 
     def translate_region(self, rect, title="", source_window=None):
         self._submit(self._manual_start(rect, title, source_window))
@@ -1295,7 +1843,7 @@ class Engine(QObject):
                 box = block.rect
                 physical = Rect(rect.x+box.x,rect.y+box.y,box.w,box.h)
                 try:
-                    arabic, cached = await Engine._translate_progress(self,source,key,physical,source_window)
+                    arabic, cached = await Engine._translate_progress(self,mark(source, block.icons),key,physical,source_window)
                 except TranslationError as exc:
                     self._report(exc)
                     failures.append(exc.code)
@@ -1303,7 +1851,7 @@ class Engine(QObject):
                     continue
                 if not source_window_current(source_window):
                     return
-                self.store.record(source, arabic, title)
+                self.store.record(source, plain(arabic), title)
                 box = block.rect
                 physical = Rect(rect.x + box.x, rect.y + box.y, box.w, box.h)
                 key = 'manual' if index == 0 else f'manual:{index}'
@@ -1321,7 +1869,8 @@ class Engine(QObject):
                         self.anchors.add(tracked, image, box, float('inf'), capture_bounds=rect)
                     else:
                         physical = anchor.rect
-                result = Translation(key, source, arabic, physical, title, cached, round((time.monotonic() - started) * 1000))
+                result = Translation(key, source, arabic, physical, title, cached, round((time.monotonic() - started) * 1000),
+                    icons=block.icons)
                 result.source_window = source_window
                 from .scene import first_line_height
                 heights = sorted(first_line_height(b) for b in blocks)
@@ -1481,9 +2030,9 @@ class Engine(QObject):
                     break
                 preview, _ = self._masked(self.preview_capture.capture(bounds).copy(), bounds)
                 import numpy as np
-                if previous is None or previous.shape != preview.shape or np.count_nonzero(np.any(
-                        np.abs(preview.astype(np.int16) - previous) > 12, axis=2)) >= 3:
-                    previous = preview.astype(np.int16)
+                if previous is None or previous.shape != preview.shape or np.count_nonzero(
+                        different(preview, previous, 12)) >= 3:
+                    previous = preview.copy()
                     image, protected = self._masked(self.capture.capture(bounds).copy(), bounds)
                     await self._follow_manual_sources(image, bounds, protected)
         except asyncio.CancelledError:
@@ -1501,7 +2050,8 @@ class Engine(QObject):
 
     async def _test(self, text=None):
         try:
-            result = (await self.translator.translate(text))[0] if text else await self.provider.translate("You need to find the key before sunset.")
+            result = (await self.translator.translate(text))[0] if text else await self.provider.translate(
+                "عليك العثور على المفتاح قبل غروب الشمس." if source_of(self.settings) == 'ar' else "You need to find the key before sunset.")
             self.tested.emit(True, result)
         except Exception as exc:
             code = exc.code if isinstance(exc, TranslationError) else "translation_failed"

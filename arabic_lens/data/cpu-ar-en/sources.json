@@ -1,0 +1,27 @@
+{
+  "id": "hplt-ar-en-int8-v1",
+  "repository": "HPLT/translate-ar-en-v1.0-hplt_opus",
+  "revision": "e96010bb0e443dd96d7c5fce62411db3f3910669",
+  "license": "CC-BY-4.0",
+  "conversion": "CTranslate2 int8, CPU",
+  "files": [
+    {
+      "file": "model.npz.best-chrf.npz",
+      "url": "https://huggingface.co/HPLT/translate-ar-en-v1.0-hplt_opus/resolve/e96010bb0e443dd96d7c5fce62411db3f3910669/model.npz.best-chrf.npz",
+      "sha256": "9182b9da5c5f97828074030d1dcafd3bfcd9244251fd5198ffbfb880bccbcd14",
+      "bytes": 307935566
+    },
+    {
+      "file": "model.ar-en.spm",
+      "url": "https://huggingface.co/HPLT/translate-ar-en-v1.0-hplt_opus/resolve/e96010bb0e443dd96d7c5fce62411db3f3910669/model.ar-en.spm",
+      "sha256": "d2130dca443b31d44dbdfa8e9c80c66f44e9bf5bdc085ad3c73f5da0c248d71a",
+      "bytes": 1509628
+    },
+    {
+      "file": "README.md",
+      "url": "https://huggingface.co/HPLT/translate-ar-en-v1.0-hplt_opus/resolve/e96010bb0e443dd96d7c5fce62411db3f3910669/README.md",
+      "sha256": "d542571478a9a0f734c8f73c160b65ec452e41dfb570ec42f81882798c18f36e",
+      "bytes": 3238
+    }
+  ]
+}

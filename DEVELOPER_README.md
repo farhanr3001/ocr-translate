@@ -1,12 +1,12 @@
 # Arabic Lens — developer and AI handoff
 
-Last reviewed **23 November 2026**. This document preserves the product decisions, implementation map, verification workflow and remaining limitations for the next developer or AI assistant. Read it alongside [README.md](README.md). Code and current test results take precedence if this snapshot becomes stale.
+Last reviewed **24 December 2026**. This document preserves the product decisions, implementation map, verification workflow and remaining limitations for the next developer or AI assistant. Read it alongside [README.md](README.md). Code and current test results take precedence if this snapshot becomes stale.
 
 In 0.1.14 settings save at the point of editing. Overlay changes update the shared preview renderer immediately and restyle displayed overlays without recapturing or translating their source. The toolbox stays open while either translation tool runs, and its confirmed reset restores the complete overlay settings object. Replace mode honors the configured background opacity and checks capture exclusion per window. A failed exclusion retries once after showing the native window and uses adjacent placement for that overlay if Windows still refuses.
 
 ## Start here
 
-Arabic Lens translates visible English into **Modern Standard Arabic** using ordinary Windows screen capture, Windows OCR, and a bundled English–Arabic translation model. It is a general desktop accessibility utility for text in applications, websites, videos and games.
+Arabic Lens translates visible English into **Modern Standard Arabic**, or visible Arabic into English, using ordinary Windows screen capture, Windows OCR, a bundled text reader and bundled translation models. It is a general desktop accessibility utility for text in applications, websites, videos and games.
 
 The intended experience is: English appears, readable Arabic appears in its place, and the user continues what they were doing. Setup, technical controls, notifications and resource usage must stay out of the way.
 
@@ -26,6 +26,54 @@ For a new session:
 Check the current Git state before issuing Git operations; the working checkout and published release may differ. The previous desktop OCR baseline was recorded before repository initialization.
 
 ## Current verified baseline
+
+### Same placement everywhere, moving scenery, Arabic to English (0.1.19)
+
+**Evidence (24 December).** The full suite passes 639 tests with 6 skips (fixtures that are not in the repository). The `windows-compat` workflow passed on the released code on builds 20348 and 26100: all seven moving texts and the still one were translated and at least 92 % covered in place, and the packaged application passed its self-tests there. Eleven replayed clips, 16 runs side by side with 0.1.18: 279 of 280 texts translated against 231, median time to the Arabic 274 ms against 510, a tenth took longer than 656 ms against 1,482, overlays lying over one another .3 % of the time against 5 %, no wrong number in either, .37 cores against .40. The missing one is a paragraph shown without its one-letter "a", which the score counts as absent. (Replayed on `42a9db4`; the release only joins pieces of a row at a smaller distance.) A live run of an earlier build (`06a3e1f`) over the real monitor, six game clips, 208 seconds, 55 pictures a second, used 1.1 of 8 processor cores. A running 0.1.18 updated itself in place with one reopening, an unchanged translation model and its data kept; a clean install and uninstall kept user data. An hour of full-screen Watch over changing game clips held 470 to 490 MB of private memory, took one step to 560 MB after 28 minutes and stayed there; handles stayed at about 1,240 (`artifacts/bench/longrun.py`). Not tested: the second laptop itself (build 22000) and a real Windows 10. The oldest build tested refuses the same calls as that laptop.
+
+On a processor four times slower the replay of the GitHub picture still shows every text, after a median of 1.5 seconds. Single sliding labels can take four seconds there; compare several runs before calling that a regression.
+
+**Capture exclusion order.** Windows builds before about 26100 refuse `WDA_EXCLUDEFROMCAPTURE` with error 8 once a window is layered. `exclude_capture` therefore creates the native window, sets the affinity while the window is still plain, and lets Qt add the translucent, click-through styles afterwards. This is what made Replace fall back to Below on the second laptop (build 22000). `tests/test_capture_exclusion_order.py` and the `windows-2022` runner (build 20348, which refuses the old order) guard it. Do not reintroduce the 0.1.15-0.1.17 workarounds: they treated the refusal as a fact.
+
+**Tilted pictures.** `OcrResult.text_angle` is not decoration. When Windows OCR judges a picture tilted, which slanted scenery often causes, it reports word rectangles in a straightened copy, up to 78 px from the words on a 1920 px capture. `ocr.level_lines` turns them back about the picture's centre.
+
+**Bundled reader** (`bundled_reader.py`, `data/reader`). PaddleOCR's PP-OCRv6 tiny line finder and Latin recognizer read English over moving scenery (`scenery_at` in the zone state); the PP-OCRv5 Arabic recognizer reads all Arabic. Still pages keep Windows OCR. ONNX Runtime runs them, with OpenCV's reader as the fallback if its DLL cannot load. Import order matters: Qt must be imported before `winrt` and ONNX Runtime, because `winrt` brings an older `msvcp140`. `tight` finds the ink per colour channel (a red word beside white ones is part of the line) and `full_line`/`arabic_line` widen it to the font's height, because grouping and type size both judge by line height. Arabic-Indic digits are read by a small stroke classifier (`indic_digits.py`, `tools/train_indic_digits.py`), as the recognizer often drops or swaps them.
+
+**Readings over moving scenery** (`readings.py`, `scene.py`). A segment keeps every reading of its words and shows the best supported one (`Votes`); a changed number must be read twice. `ink_of`/`remains` compare only the strokes, so moving scenery neither removes an overlay nor restarts its settling delay. Two agreeing reads skip the rest of the delay (`Segment.agreed`). A box that differs by a few pixels from look to look does not move words that stand still (`TextScene._unmoved`), and an anchor that OCR moves takes its pixel sample from the same place; otherwise the two trackers drag the overlay back and forth.
+
+**Labels that slide with the scenery.** A name hanging over an object moves while the camera turns. `Segment.drifted` searches the letter strokes (`readings.find_ink`) within 64 px of the last place and `Engine._drift` takes the overlay along, about 3 ms per search. It runs only while the zone's scenery moved within the last two seconds: scrolling pages belong to `VisualAnchors`. A stroke match alone also fits other words, so `_other_strokes` rejects a place with extra strokes in it. The search runs once more right before a result is shown, because the words may have moved during translation. A label that slid far still keeps its identity in `scene._score` when it was followed before.
+
+**Screen change reports** (`screen_changes.py`). DXGI desktop duplication, called through ctypes, only says when and where the screen changed. It is used to skip looks at a still screen and to look at once when something changes. Any failure falls back silently to the clock. No pixels are taken from it.
+
+**Rest while the screen stands still.** A screen that has not changed for five seconds is looked at three times a second instead of up to thirteen (`Engine._calm`, the interval in the Watch loop), its preview picture is reused for up to a second (`PreviewCaptureService`), and the checks of covered text wait longer. A change report from `ScreenChanges` ends the rest at once, so nothing appears later than before. `engine.different` compares pictures with OpenCV; it gives exactly the answers of the older numpy formula. The translator's helper thread used to spin for 200 ms after every sentence; `KMP_BLOCKTIME=1`, set in `offline.py` before CTranslate2 is imported, saves about a sixth of the translation work with the same output.
+
+**When no window has the focus.** `active_window()` is empty while Windows moves the focus or when only a minimized window has it. Full-screen Watch waits one second and then keeps watching the monitor it was on (`Engine._screen_without_focus`). This came from one GitHub run that showed no translation for its whole length with almost no processor use. A missing focus explains it but was not caught in the act: ten repeats, five with the change and five without, all translated. `tests/test_watch_without_focus.py` tests the state itself. Excluded programs stay excluded.
+
+**Memory.** `arabic_lens/__init__.py` sets `OPENBLAS_NUM_THREADS=1` before numpy is imported; numpy otherwise reserves about 236 MB on an eight-core processor for threads that are never used. `bundled_reader.Network` keeps no memory plan for each picture size, and the line readers return their memory after every line, which saves 100 MB with the same words and the same processor time. Twenty minutes of four looping games showed no growth: 750 MB private after 80 seconds and 763 MB at the end, before these two savings. In the same 45 seconds of a game they brought the application from 699 to 437 MB private with equal reads per second and equal processor time (0.90 of a core).
+
+**Processor or graphics card.** Measured in December 2026 on an RTX 2070 SUPER through DirectML, with the same pictures and equal answers: finding text cost 6 ms of processor time a call instead of 43 ms, reading a line was slower (28 ms against 8 ms, because every line has another width), start-up took several seconds longer, and the card gave up 11 to 15 percentage points of its time and about 440 MB of its memory to save a fifth of one processor core. Games are usually limited by the card, so the application stays on the processor. An 8-bit copy of the text finder was slower on this processor (27 ms against 21 ms) and missed a tenth of the text. Searching only a tile's own part before the padded part saved nothing in the replays. `artifacts/bench` holds the tools.
+
+**Direction.** `settings.source_language` is `en` or `ar`; the target is the other one. Settings, Translation has the From/Into choice, applied by rebuilding the reader and provider. English over Arabic uses mirrored placement (`side` in `OverlayManager.show`) and the `cpu-ar-en` model.
+
+**Translation quality.** The models know single sentences and sometimes left out the second of two, so `offline.translate` sends each sentence separately (`languages.sentences`). Bare interface words have a fixed meaning in `ARABIC_LABELS` and `LABELS`; keep words whose meaning depends on the app out of those tables. "Hold E to ..." is rephrased before translation. The local cache namespace carries `/sentences` so results from before this change are not reused.
+
+**Prompts and stock phrases** (`phrases.py`). The models learned from prose: "Hold to go prone" became "liable to go" and "Quit to desktop" became giving up a habit. `known_phrase` answers whole button prompts (`ACTIONS`) and settled phrases (`PHRASES`) before the model is asked. A sentence that merely contains such words is left to the model. Add only phrases whose meaning does not depend on the program.
+
+**Lines across screen tiles.** Full-screen Watch reads the screen in tiles whose captures overlap by 256 px, so a tile sees at most 896 px at 1080p and a long subtitle used to lose both ends. `Engine._whole_rows` looks at rows that end near a tile edge, reads that row once across the whole screen, and compares. The tile that holds the middle of the line widens its capture (`_widen`, `state['reach']`) and shows it whole; the others leave their pieces out. `_rebase` moves everything a tile knows to the new corner, so its other overlays stay as they are, and the tile returns to its usual size 20 seconds after the last long line. `engine.cut_from_line` and `TextScene.rejoined` do the same for a word cut at a border or a row read in two pieces. `tests/test_long_lines.py` covers it with a stand-in reader; the replay cases `king` and `page` with real pictures.
+
+**Subtitles over a film.** In a film every tile changes all the time, and one round of reading them takes about half a second. Four things keep subtitles from waiting for it. `Engine._watch_empty_rows` looks about twenty times a second at the row where the last subtitle stood and asks `readings.text_appeared` whether letters hold still there that an earlier look did not have; the next subtitle nearly always comes at the same place. A tile whose margin shows words that belong to a neighbour tells it (`_tell_owner`, `_read_soon`). `_next_scan` serves such a tile (`urgent_ocr`) before the rest of the round, even if it had its turn. `Engine._film` sends the calm corners of a film to the bundled reader as well: the thorough Windows reading for still pages takes up to 0.4 s while all others wait. One subtitle gets one overlay: `group_lines` accepts overlapping boxes of outlined rows, and `piece_of` compares a tile's text with every row of a neighbour's paragraph. A row found in two pieces is joined again in both readers (`text.goes_on`), rows of a known paragraph stay that paragraph (`TextScene._same_paragraph`), and a piece shown before its neighbour had the whole row is taken away (`reconcile_zone_blocks`). Letters read while they faded out are compared more closely with the empty place (`VisualAnchors.identical`), or their overlay would stay. The replay case `tears` (a film with subtitles, moving and calm shots) and `tests/test_film_subtitles.py` cover it.
+
+**Key names in control lists** (`phrases.control_hint`). "Sprint Left Shift" became "left transformation" and "Jump Space" became outer space. A key keeps the name printed on it and only the action is translated, "[Hold]" becomes "press longer", and "Left Shit", a slip of the reader, is Shift. "Space", "Tab", "Enter" and single letters are everyday words too, so they count as keys only in brackets or after an action of `ACTIONS`/`MOVES`: "Open Space", "Night Shift" and "Plan B" stay with the model.
+
+**Pictures read as letters.** `bundled_reader.without_marker` drops a checkbox read as the "O" of "O PROCEED TO SECOND TARGET"; `scrap` drops a lone letter or a sliver of a word from the moving-scenery reader.
+
+**Pictures inside a sentence** (`icons.py`). "Press [d-pad] to use Binocular Mode" keeps the picture itself, cut from the screen, at its place in the Arabic sentence. `find_icons` runs after either reader and looks only where a row has room for a picture or a doubtful word, using the word positions the reader reported. A block's text stays plain and `TextBlock.icons` travels beside it; the marks U+E000 to U+E007 stand for the icons only while blocks are joined and translated, and in the cache key. The model sees `X1`, `X2`; a translation that loses or doubles one is tried again, then made from the pieces on both sides. `InlineIcons` in `overlay.py` draws the pictures on the text line without making the row taller. An icon before a label or a new sentence stays uncovered on the screen; only one that begins a wrapped row is carried. When the finder is unsure it returns the very same line object, which is the behaviour without icons: keep it that way, because a wrong picture is worse than none. Pixels must never reach the cache, history, settings or log. The Arabic reader reports no word positions, so Arabic to English has no icons. After a button verb, or after a number, a single sign needs less evidence (`prompt` in `_pictorial`): closed and full, lettering inside, or taller than the letter it was read as. Check new rules against typed letters ("Press Q to"), heavy fonts at 14 to 18 px and coloured statistics bars ("99 %", "0 ms"): each has passed for an icon once. The moving reader reports nothing at all for most emoji at the end of a line, so that place is looked at whenever something is drawn there on an even background.
+
+**See-through background.** The default `background_opacity` is 95 (was 78) and corners never cut into the covered text (`_covering_radius`). Settings schema 10 raises only an untouched 78.
+
+**Testing without the desktop.** `QTest.qWait` holds Python's global lock and starves the engine thread; `tests/conftest.py` replaces it, which cut the suite from 137 s to about 30 s. Do not measure timings with the original.
+
+**Full-screen check on a real desktop.** `tools/fullscreen_check.py OUT` plays a moving picture with prompts, subtitles and a sliding label over the whole monitor, runs the real application in full-screen Watch and compares every overlay with the words it should cover. It takes the monitor for half a minute, so the `windows-compat` workflow runs it on builds 20348 and 26100 together with the packaged self-test.
 
 ### Reverted to 0.1.14 behaviour (0.1.18)
 
@@ -269,7 +317,7 @@ Windows 10 version 2004+ or Windows 11, x64, with English Windows OCR installed.
 | --- | --- |
 | UI and rendering | PySide6 6.11.2 / Qt Widgets, signals, QTextDocument RTL, tray and custom windows |
 | Native integration | `ctypes` Windows APIs: DPI, GDI capture, HWND/source state, hotkeys, DPAPI and capture exclusion |
-| OCR | PyWinRT runtime and Windows.* packages 3.2.1; Windows.Media.Ocr English engine |
+| OCR | PyWinRT runtime and Windows.* packages 3.2.1; Windows.Media.Ocr English engine. PaddleOCR networks on ONNX Runtime 1.23.2 for moving scenery and Arabic |
 | Images | NumPy 2.2.6, OpenCV headless 5.0.0.93, Pillow 12.3.0 |
 | Translation inference | CTranslate2 4.8.2 and SentencePiece 0.2.1 |
 | Optional HTTP providers | HTTPX 0.28.1 |
@@ -315,6 +363,12 @@ UI / tray / global shortcut
 | `models.py` | Shared rectangle/text data structures |
 | `detection.py`, `anchors.py`, `source_monitor.py` | Change/region tracking, bounded source-patch matching and source-window validity |
 | `ocr.py`, `numeric_ocr.py` | Replaceable OCR interface, native English recognition, coverage retries and numeric recovery |
+| `bundled_reader.py`, `indic_digits.py` | Line finder and recognizers for moving scenery and Arabic, Arabic-Indic digits, packaged self test |
+| `scene.py`, `readings.py` | Text segments of one Watch unit, competing readings, stroke comparison |
+| `screen_changes.py` | Windows' own reports of when and where the screen changed |
+| `languages.py` | Direction, fixed interface words, sentence splitting |
+| `phrases.py` | Settled Arabic for button prompts and stock phrases |
+| `icons.py` | Button, key and emoji pictures inside sentences: finding them, their marks and their place in the translation |
 | `layout.py`, `text.py`, `formatting.py` | Containers/cells/paragraphs, normalization/filtering, formatting and values |
 | `translation.py`, `offline.py` | Provider abstraction, optional remote providers, de-duplication/cache service, active local model and batching |
 | `storage.py` | SQLite cache/history, memory cache, seed packs, limits and pruning |
@@ -384,7 +438,7 @@ Runtime data defaults to `%LOCALAPPDATA%\ArabicLens`: `settings.json`, `translat
 
 Tests must use `--data-dir` or temporary stores. Never copy a user's keys/history into a fixture or a distributable. Diagnostic captured text and screenshot artifacts may contain private material; keep these out of normal logs and public distributions.
 
-Current settings schema is **7**. Defaults include built-in offline translation, UI filtering on, minimum text length 1, up to 128 regions, source-following on, Ctrl+Alt interaction, Replace positioning, and persistent overlays. Migration logic preserves configured providers and customizations, switches unconfigured legacy providers to built-in, and repairs old default thresholds/shortcuts. Add migration tests for future schema changes; do not blindly reset a user's edited value because a default changed.
+Current settings schema is **10**. Defaults include built-in offline translation, UI filtering on, minimum text length 1, up to 128 regions, source-following on, Ctrl+Alt interaction, Replace positioning, and persistent overlays. Migration logic preserves configured providers and customizations, switches unconfigured legacy providers to built-in, and repairs old default thresholds/shortcuts. Add migration tests for future schema changes; do not blindly reset a user's edited value because a default changed.
 
 ## Test workflow
 
@@ -407,6 +461,7 @@ Under a restricted execution token, native capture tests may fail with `Screen c
 | Tests | What to protect |
 | --- | --- |
 | `test_core.py`, `test_translation_cleanup.py`, `test_document_layout_and_tracking.py` | Normalization, entities, numeric integrity, paragraphs/lists and tracking |
+| `test_inline_icons.py` | Pictures found at their place, letters never taken for pictures, icons kept through translation, wrapped rows, sliding labels and drawing |
 | `test_ocr_coverage.py`, `test_desktop_coverage.py`, `test_cell_layout.py` | Native fixture coverage, complementary passes, paragraphs vs cells, fragments, labels and numeric/icon noise |
 | `test_engine_integration.py`, `test_multi_region.py`, `test_watch_isolation.py` | Independent zones, changed crops, stale tasks, unchanged block retention and bounded processing |
 | `test_watch_video_replay.py` | Recording-driven change detection and navigation retention; inspect where OCR is stubbed |
@@ -415,6 +470,12 @@ Under a restricted execution token, native capture tests may fail with `Screen c
 | `test_watch_workflow.py`, `test_app_blocks_and_controls.py`, `test_ui.py` | New/previous/preset/fullscreen flows, blocked apps, field scrolling and settings wiring |
 | `test_offline.py`, `test_provider.py`, `test_seed.py` | Real model, provider errors, caching, seeds, cancellation and translation contracts |
 | `test_startup.py`, `test_windows_integration.py`, `test_preview_capture.py`, `test_appearance.py` | Native capture, startup, monitor/preview geometry and styling |
+| `test_capture_exclusion_order.py`, `test_steady_placement.py` | Replace works on older Windows builds, boxes exactly on the words, no drifting, no words showing through |
+| `test_bundled_reader.py`, `test_moving_scenery_readings.py`, `test_screen_changes.py` | Reading over moving scenery, competing readings, change reports |
+| `test_sliding_labels.py`, `test_steady_placement.py` | Labels that move with the scenery, steady boxes that cover the original |
+| `test_long_lines.py` | Subtitles wider than a screen tile: read whole, once, without disturbing other overlays |
+| `test_film_subtitles.py` | Subtitles over a film: one overlay each, noticed where the last one stood, common misreadings repaired |
+| `test_arabic_to_english.py`, `test_short_labels_and_sentences.py` | Both directions, interface words, complete sentences |
 
 Tests are not all end-to-end: read fixtures/mocks before stating what they prove. First add a meaningful regression for a demonstrated bug, then fix it. Avoid tests that only mirror implementation constants or delete assertions to obtain a green run.
 
@@ -483,7 +544,7 @@ if ($smoke.ExitCode -ne 0) { throw 'Packaged smoke test failed; inspect startup-
 Get-Content -LiteralPath (Join-Path $smokeDir 'offline-translation.json')
 ```
 
-Confirm success in the result and inspect generated English/Arabic UI images. Smoke mode catches startup failures to a file instead of displaying PyInstaller exception dialogs. Merely launching a GUI executable from PowerShell and seeing the shell return is not proof of success.
+Confirm success in `offline-translation.json`, `screen-translation.json` and `reader.json` (its `engine` must be `onnxruntime`) and inspect generated English/Arabic UI images. Smoke mode catches startup failures to a file instead of displaying PyInstaller exception dialogs. Merely launching a GUI executable from PowerShell and seeing the shell return is not proof of success.
 
 The existing [guarded deployment script](artifacts/watch-area-deploy.ps1) expects the staged paths above. Inspect it before use; despite living in `artifacts`, it is an operational helper rather than a generated report. It verifies workspace paths and the running executable path, refuses to replace a visible Settings session, stops the verified old instance, moves the live folder to a backup, installs the stage, refreshes the ZIP, restarts minimized and checks startup. It retains/restores the backup on failure paths where possible. Do not bypass its unsaved-edit safeguard or broadly kill every similarly named process.
 

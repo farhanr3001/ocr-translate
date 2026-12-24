@@ -19,7 +19,7 @@ class OverlaySettings:
     font_size: int = 23
     text_color: str = "#ffffff"
     background_color: str = "#10151d"
-    background_opacity: int = 78
+    background_opacity: int = 95
     opacity: int = 100
     padding: int = 14
     radius: int = 12
@@ -39,7 +39,7 @@ class OverlaySettings:
 
 @dataclass
 class Settings:
-    schema_version: int = 8
+    schema_version: int = 10
     language: str = "en"
     first_run: bool = True
     start_minimized: bool = False
@@ -51,6 +51,8 @@ class Settings:
     auto_check_updates: bool = True
     update_last_prompt_version: str = ""
     update_last_prompt_time: float = 0.0
+    # Read from the screen; translations appear in the other language.
+    source_language: str = "en"
     provider: str = "Built-in offline"
     endpoint: str = ""
     model: str = ""
@@ -157,6 +159,11 @@ class SettingsService:
                 data['schema_version'] = 7
             if data.get('schema_version', 7) < 8:
                 data['schema_version'] = 8
+            if data.get('schema_version', 8) < 10:  # 9 was the withdrawn 0.1.17.
+                # The words underneath showed through the old default.
+                if overlay.get('background_opacity', 78) == 78:
+                    overlay['background_opacity'] = 95
+                data['schema_version'] = 10
             self.settings = Settings(**{k: v for k, v in data.items() if k in Settings.__dataclass_fields__})
             self.settings.overlay = OverlaySettings(**{k: v for k, v in overlay.items() if k in OverlaySettings.__dataclass_fields__})
             self.settings.overlay.persistence = True
@@ -186,6 +193,8 @@ class SettingsService:
             self.settings.watch_presets = [dict(p, areas=clean_areas(p.get('areas')),
                 origin=(clean_areas([p.get('origin')]) or [None])[0]) for p in self.settings.watch_presets[:50]
                 if isinstance(p, dict) and isinstance(p.get('name'), str) and isinstance(p.get('areas'), list) and clean_areas(p.get('areas'))]
+            if self.settings.source_language not in ('en', 'ar'):
+                self.settings.source_language = 'en'
             if self.settings.watch_startup not in ('fullscreen', 'new', 'previous', 'presets'):
                 self.settings.watch_startup = 'new'
             defaults = Settings().shortcuts

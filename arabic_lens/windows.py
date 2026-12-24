@@ -3,6 +3,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import os
 import sys
+import time
 import winreg
 import numpy as np
 from .models import Rect
@@ -11,6 +12,7 @@ user32 = C.WinDLL("user32", use_last_error=True)
 gdi32 = C.WinDLL("gdi32", use_last_error=True)
 user32.GetForegroundWindow.restype = W.HWND
 user32.WindowFromPoint.argtypes = [W.POINT]
+user32.MonitorFromPoint.argtypes = [W.POINT, W.DWORD]
 user32.WindowFromPoint.restype = W.HWND
 user32.GetAncestor.argtypes = [W.HWND, W.UINT]
 user32.GetAncestor.restype = W.HWND
@@ -85,10 +87,17 @@ def physical_monitors():
     return found
 
 
-def monitor_rect(hwnd):
+def monitor_rect(hwnd=None):
+    """The screen of a window or, without one, the screen with the mouse pointer."""
     info = MonitorInfo()
     info.size = C.sizeof(info)
-    if not user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), C.byref(info)):
+    if hwnd:
+        monitor = user32.MonitorFromWindow(hwnd, 2)
+    else:
+        point = W.POINT()
+        user32.GetCursorPos(C.byref(point))
+        monitor = user32.MonitorFromPoint(point, 1)
+    if not user32.GetMonitorInfoW(monitor, C.byref(info)):
         raise OSError("Monitor unavailable")
     r = info.monitor
     return Rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
@@ -110,6 +119,14 @@ def active_window(active_only=True):
         return None
     rect = Rect(r.left, r.top, r.right - r.left, r.bottom - r.top).intersect(monitor)
     return (int(hwnd), rect, title.value) if rect.w > 30 and rect.h > 30 else None
+
+
+def unfocused():
+    """True while no usable window has the keyboard. Windows leaves nothing
+    focused after some windows close, or keeps a minimized one; the picture on
+    screen is still there to translate."""
+    hwnd = user32.GetForegroundWindow()
+    return not hwnd or bool(user32.IsIconic(hwnd))
 
 
 def window_identity(hwnd):
@@ -172,8 +189,37 @@ def focus_chosen_window(hwnd):
     return int(user32.GetForegroundWindow() or 0) == hwnd
 
 
+user32.GetWindowLongW.argtypes = [W.HWND, C.c_int]
+user32.GetWindowLongW.restype = C.c_long
+user32.SetWindowLongW.argtypes = [W.HWND, C.c_int, C.c_long]
+user32.SetWindowLongW.restype = C.c_long
+user32.GetWindowDisplayAffinity.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+WS_EX_LAYERED = 0x00080000
+
+
 def exclude_capture(widget):
-    return bool(user32.SetWindowDisplayAffinity(int(widget.winId()), 0x11))
+    """Hide one of our windows from screen capture (including our own).
+
+    Order matters. Windows builds before about 23H2 refuse this (error 8,
+    ERROR_NOT_ENOUGH_MEMORY) for a layered window that has not been drawn yet,
+    which is every translucent Qt window at creation. They accept it for an
+    ordinary window and keep it once the window becomes layered, so the layered
+    style is set aside for the call and then restored. Same path on every PC.
+    """
+    hwnd = int(widget.winId())
+    style = user32.GetWindowLongW(hwnd, -20)
+    layered = bool(style & WS_EX_LAYERED)
+    if layered:
+        user32.SetWindowLongW(hwnd, -20, style & ~WS_EX_LAYERED)
+    accepted = bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))
+    if layered:
+        user32.SetWindowLongW(hwnd, -20, style)
+        # Read back after restoring: only a window that is still excluded in
+        # its final form may be placed over the text it covers.
+        affinity = W.DWORD()
+        accepted = (accepted and bool(user32.GetWindowDisplayAffinity(hwnd, C.byref(affinity)))
+                    and affinity.value == 0x11)
+    return accepted
 
 
 def set_startup(enabled):
@@ -239,15 +285,28 @@ class PreviewCaptureService(CaptureService):
     """Reuse a 320×180 DIB; never allocate a full desktop frame for idle checks."""
     def __init__(self):
         super().__init__()
+        self.changes, self.held = None, {}  # A ScreenChanges, set by Watch.
         # BLACKONWHITE's bitwise shrink can erase thin white text on dark games.
         # HALFTONE preserves its contribution in the small change preview.
         gdi32.SetStretchBltMode(self.dc, 4)
         gdi32.SetBrushOrgEx(self.dc, 0, 0, None)
 
     def capture(self, rect):
+        # Shrinking the whole desktop is the largest cost of watching a still
+        # page. Skip it while Windows reports no change there, but never for
+        # longer than half a second, or a second once it has been still for five.
+        now = time.monotonic()
+        at, image = self.held.get(rect, (0, None))
+        if (image is not None and now - at < 1 and self.changes.quiet(rect, at)
+                and (now - at < .5 or self.changes.quiet(rect, now - 5))):
+            return image
         super().capture(Rect(rect.x, rect.y, 320, 180))
         if not gdi32.StretchBlt(self.dc, 0, 0, 320, 180, self.screen,
                 rect.x, rect.y, rect.w, rect.h, 0x00CC0020 | 0x40000000):
             raise OSError('Screen capture unavailable')
         gdi32.GdiFlush()
+        if self.changes is not None:
+            if len(self.held) > 24:
+                self.held.clear()
+            self.held[rect] = now, self.buffer.copy()
         return self.buffer

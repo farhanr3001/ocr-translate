@@ -5,6 +5,7 @@ import json
 import hashlib
 from pathlib import Path
 from collections import OrderedDict
+from .languages import source_of
 from .text import normalize, clean_translation, preserves_acronyms
 
 
@@ -34,9 +35,11 @@ class TranslationStore:
 
     def namespace(self):
         if self.settings.provider == 'Built-in offline':
-            from .offline import MODEL_ID
-            return MODEL_ID
+            from .offline import MODEL_IDS
+            return MODEL_IDS[source_of(self.settings)] + '/sentences'  # Earlier results may lack a sentence.
         details = (self.settings.provider, self.settings.endpoint, self.settings.model, self.settings.azure_region)
+        if source_of(self.settings) == 'ar':
+            details += ('ar',)
         return 'remote-' + hashlib.sha256(json.dumps(details).encode()).hexdigest()[:16]
 
     def seed_pack(self, path, force=False):
