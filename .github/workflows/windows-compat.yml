@@ -5,9 +5,10 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - arabic_lens/overlay.py
-      - arabic_lens/windows.py
-      - arabic_lens/version.py
+      - 'arabic_lens/**'
+      - main.py
+      - 'requirements*.txt'
+      - tools/build.py
       - tests/test_capture_exclusion_order.py
       - tools/overlay_exclusion_probe.py
       - tools/fullscreen_check.py
