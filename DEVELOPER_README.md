@@ -1,12 +1,12 @@
 # Arabic Lens — developer and AI handoff
 
-Last reviewed **23 November 2026**. This document preserves the product decisions, implementation map, verification workflow and remaining limitations for the next developer or AI assistant. Read it alongside [README.md](README.md). Code and current test results take precedence if this snapshot becomes stale.
+Last reviewed **24 December 2026**. This document preserves the product decisions, implementation map, verification workflow and remaining limitations for the next developer or AI assistant. Read it alongside [README.md](README.md). Code and current test results take precedence if this snapshot becomes stale.
 
 In 0.1.14 settings save at the point of editing. Overlay changes update the shared preview renderer immediately and restyle displayed overlays without recapturing or translating their source. The toolbox stays open while either translation tool runs, and its confirmed reset restores the complete overlay settings object. Replace mode honors the configured background opacity and checks capture exclusion per window. A failed exclusion retries once after showing the native window and uses adjacent placement for that overlay if Windows still refuses.
 
 ## Start here
 
-Arabic Lens translates visible English into **Modern Standard Arabic** using ordinary Windows screen capture, Windows OCR, and a bundled English–Arabic translation model. It is a general desktop accessibility utility for text in applications, websites, videos and games.
+Arabic Lens translates visible English into **Modern Standard Arabic**, or visible Arabic into English, using ordinary Windows screen capture, Windows OCR, a bundled text reader and bundled translation models. It is a general desktop accessibility utility for text in applications, websites, videos and games.
 
 The intended experience is: English appears, readable Arabic appears in its place, and the user continues what they were doing. Setup, technical controls, notifications and resource usage must stay out of the way.
 
@@ -26,6 +26,28 @@ For a new session:
 Check the current Git state before issuing Git operations; the working checkout and published release may differ. The previous desktop OCR baseline was recorded before repository initialization.
 
 ## Current verified baseline
+
+### Same placement everywhere, moving scenery, Arabic to English (0.1.19)
+
+EVIDENCE_PLACEHOLDER
+
+**Capture exclusion order.** Windows builds before about 26100 refuse `WDA_EXCLUDEFROMCAPTURE` with error 8 once a window is layered. `exclude_capture` therefore creates the native window, sets the affinity while the window is still plain, and lets Qt add the translucent, click-through styles afterwards. This is what made Replace fall back to Below on the second laptop (build 22000). `tests/test_capture_exclusion_order.py` and the `windows-2022` runner (build 20348, which refuses the old order) guard it. Do not reintroduce the 0.1.15-0.1.17 workarounds: they treated the refusal as a fact.
+
+**Tilted pictures.** `OcrResult.text_angle` is not decoration. When Windows OCR judges a picture tilted, which slanted scenery often causes, it reports word rectangles in a straightened copy, up to 78 px from the words on a 1920 px capture. `ocr.level_lines` turns them back about the picture's centre.
+
+**Bundled reader** (`bundled_reader.py`, `data/reader`). PaddleOCR's PP-OCRv6 tiny line finder and Latin recognizer read English over moving scenery (`scenery_at` in the zone state); the PP-OCRv5 Arabic recognizer reads all Arabic. Still pages keep Windows OCR. ONNX Runtime runs them, with OpenCV's reader as the fallback if its DLL cannot load. Import order matters: Qt must be imported before `winrt` and ONNX Runtime, because `winrt` brings an older `msvcp140`. `tight` finds the ink per colour channel (a red word beside white ones is part of the line) and `full_line`/`arabic_line` widen it to the font's height, because grouping and type size both judge by line height. Arabic-Indic digits are read by a small stroke classifier (`indic_digits.py`, `tools/train_indic_digits.py`), as the recognizer often drops or swaps them.
+
+**Readings over moving scenery** (`readings.py`, `scene.py`). A segment keeps every reading of its words and shows the best supported one (`Votes`); a changed number must be read twice. `ink_of`/`remains` compare only the strokes, so moving scenery neither removes an overlay nor restarts its settling delay. Two agreeing reads skip the rest of the delay (`Segment.agreed`). A box that differs by a few pixels from look to look does not move words that stand still (`TextScene._unmoved`), and an anchor that OCR moves takes its pixel sample from the same place; otherwise the two trackers drag the overlay back and forth.
+
+**Screen change reports** (`screen_changes.py`). DXGI desktop duplication, called through ctypes, only says when and where the screen changed. It is used to skip looks at a still screen and to look at once when something changes. Any failure falls back silently to the clock. No pixels are taken from it.
+
+**Direction.** `settings.source_language` is `en` or `ar`; the target is the other one. Settings, Translation has the From/Into choice, applied by rebuilding the reader and provider. English over Arabic uses mirrored placement (`side` in `OverlayManager.show`) and the `cpu-ar-en` model.
+
+**Translation quality.** The models know single sentences and sometimes left out the second of two, so `offline.translate` sends each sentence separately (`languages.sentences`). Bare interface words have a fixed meaning in `ARABIC_LABELS` and `LABELS`; keep words whose meaning depends on the app out of those tables. "Hold E to ..." is rephrased before translation. The local cache namespace carries `/sentences` so results from before this change are not reused.
+
+**See-through background.** The default `background_opacity` is 95 (was 78) and corners never cut into the covered text (`_covering_radius`). Settings schema 10 raises only an untouched 78.
+
+**Testing without the desktop.** `QTest.qWait` holds Python's global lock and starves the engine thread; `tests/conftest.py` replaces it, which cut the suite from 137 s to about 30 s. Do not measure timings with the original.
 
 ### Reverted to 0.1.14 behaviour (0.1.18)
 
@@ -269,7 +291,7 @@ Windows 10 version 2004+ or Windows 11, x64, with English Windows OCR installed.
 | --- | --- |
 | UI and rendering | PySide6 6.11.2 / Qt Widgets, signals, QTextDocument RTL, tray and custom windows |
 | Native integration | `ctypes` Windows APIs: DPI, GDI capture, HWND/source state, hotkeys, DPAPI and capture exclusion |
-| OCR | PyWinRT runtime and Windows.* packages 3.2.1; Windows.Media.Ocr English engine |
+| OCR | PyWinRT runtime and Windows.* packages 3.2.1; Windows.Media.Ocr English engine. PaddleOCR networks on ONNX Runtime 1.23.2 for moving scenery and Arabic |
 | Images | NumPy 2.2.6, OpenCV headless 5.0.0.93, Pillow 12.3.0 |
 | Translation inference | CTranslate2 4.8.2 and SentencePiece 0.2.1 |
 | Optional HTTP providers | HTTPX 0.28.1 |
@@ -315,6 +337,10 @@ UI / tray / global shortcut
 | `models.py` | Shared rectangle/text data structures |
 | `detection.py`, `anchors.py`, `source_monitor.py` | Change/region tracking, bounded source-patch matching and source-window validity |
 | `ocr.py`, `numeric_ocr.py` | Replaceable OCR interface, native English recognition, coverage retries and numeric recovery |
+| `bundled_reader.py`, `indic_digits.py` | Line finder and recognizers for moving scenery and Arabic, Arabic-Indic digits, packaged self test |
+| `scene.py`, `readings.py` | Text segments of one Watch unit, competing readings, stroke comparison |
+| `screen_changes.py` | Windows' own reports of when and where the screen changed |
+| `languages.py` | Direction, fixed interface words, sentence splitting |
 | `layout.py`, `text.py`, `formatting.py` | Containers/cells/paragraphs, normalization/filtering, formatting and values |
 | `translation.py`, `offline.py` | Provider abstraction, optional remote providers, de-duplication/cache service, active local model and batching |
 | `storage.py` | SQLite cache/history, memory cache, seed packs, limits and pruning |
@@ -384,7 +410,7 @@ Runtime data defaults to `%LOCALAPPDATA%\ArabicLens`: `settings.json`, `translat
 
 Tests must use `--data-dir` or temporary stores. Never copy a user's keys/history into a fixture or a distributable. Diagnostic captured text and screenshot artifacts may contain private material; keep these out of normal logs and public distributions.
 
-Current settings schema is **7**. Defaults include built-in offline translation, UI filtering on, minimum text length 1, up to 128 regions, source-following on, Ctrl+Alt interaction, Replace positioning, and persistent overlays. Migration logic preserves configured providers and customizations, switches unconfigured legacy providers to built-in, and repairs old default thresholds/shortcuts. Add migration tests for future schema changes; do not blindly reset a user's edited value because a default changed.
+Current settings schema is **10**. Defaults include built-in offline translation, UI filtering on, minimum text length 1, up to 128 regions, source-following on, Ctrl+Alt interaction, Replace positioning, and persistent overlays. Migration logic preserves configured providers and customizations, switches unconfigured legacy providers to built-in, and repairs old default thresholds/shortcuts. Add migration tests for future schema changes; do not blindly reset a user's edited value because a default changed.
 
 ## Test workflow
 
@@ -415,6 +441,9 @@ Under a restricted execution token, native capture tests may fail with `Screen c
 | `test_watch_workflow.py`, `test_app_blocks_and_controls.py`, `test_ui.py` | New/previous/preset/fullscreen flows, blocked apps, field scrolling and settings wiring |
 | `test_offline.py`, `test_provider.py`, `test_seed.py` | Real model, provider errors, caching, seeds, cancellation and translation contracts |
 | `test_startup.py`, `test_windows_integration.py`, `test_preview_capture.py`, `test_appearance.py` | Native capture, startup, monitor/preview geometry and styling |
+| `test_capture_exclusion_order.py`, `test_steady_placement.py` | Replace works on older Windows builds, boxes exactly on the words, no drifting, no words showing through |
+| `test_bundled_reader.py`, `test_moving_scenery_readings.py`, `test_screen_changes.py` | Reading over moving scenery, competing readings, change reports |
+| `test_arabic_to_english.py`, `test_short_labels_and_sentences.py` | Both directions, interface words, complete sentences |
 
 Tests are not all end-to-end: read fixtures/mocks before stating what they prove. First add a meaningful regression for a demonstrated bug, then fix it. Avoid tests that only mirror implementation constants or delete assertions to obtain a green run.
 
@@ -483,7 +512,7 @@ if ($smoke.ExitCode -ne 0) { throw 'Packaged smoke test failed; inspect startup-
 Get-Content -LiteralPath (Join-Path $smokeDir 'offline-translation.json')
 ```
 
-Confirm success in the result and inspect generated English/Arabic UI images. Smoke mode catches startup failures to a file instead of displaying PyInstaller exception dialogs. Merely launching a GUI executable from PowerShell and seeing the shell return is not proof of success.
+Confirm success in `offline-translation.json`, `screen-translation.json` and `reader.json` (its `engine` must be `onnxruntime`) and inspect generated English/Arabic UI images. Smoke mode catches startup failures to a file instead of displaying PyInstaller exception dialogs. Merely launching a GUI executable from PowerShell and seeing the shell return is not proof of success.
 
 The existing [guarded deployment script](artifacts/watch-area-deploy.ps1) expects the staged paths above. Inspect it before use; despite living in `artifacts`, it is an operational helper rather than a generated report. It verifies workspace paths and the running executable path, refuses to replace a visible Settings session, stops the verified old instance, moves the live folder to a backup, installs the stage, refreshes the ZIP, restarts minimized and checks startup. It retains/restores the backup on failure paths where possible. Do not bypass its unsaved-edit safeguard or broadly kill every similarly named process.
 

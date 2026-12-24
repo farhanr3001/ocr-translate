@@ -155,7 +155,11 @@ def test_gauges_and_timers_stay_in_the_game(text, value):
 
 @pytest.mark.parametrize('seen,meant', [
     ("I'II wait by the fountain.", "I'll wait by the fountain."), ("We'Il go ona boat.", "We'll go on a boat."),
-    ('Hold ona second!', 'Hold on a second!'), ('Tell me ifwe can go.', 'Tell me if we can go.'),
+    ('Hold ona second!', 'Hold on a second!'),
+    ('Press Fto open the door.', 'Press F to open the door.'), ('HOLD ETO SKIP', 'HOLD E TO SKIP'),
+    ('l asked Nora to meet us.', 'I asked Nora to meet us.'), ('lasked Nora to meet us.', 'I asked Nora to meet us.'),
+    ('after the Iast train.', 'after the last train.'), ('Is it late or later?', 'Is it late or later?'),
+    ('Mr. Ivanov is here now.', 'Mr. Ivanov is here now.'), ('Press Foto to continue', 'Press Foto to continue'), ('Tell me ifwe can go.', 'Tell me if we can go.'),
     ('Boxes in thevan by noon', 'Boxes in the van by noon'), ('This willdrain your battery', 'This will drain your battery'),
 ])
 def test_lost_spaces_and_double_l_are_repaired(seen, meant):

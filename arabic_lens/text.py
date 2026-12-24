@@ -70,11 +70,28 @@ def _separate(word):
     return ' '.join(found[0]) if len(found) == 1 else word
 
 
+def _capital_i(match):
+    """"Iast" is "last"; "lasked" at the start of a sentence is "I asked"."""
+    word = match.group()
+    if plausible_word(word):
+        return word
+    if word[0] == 'I' and len(word) > 2 and plausible_word('l' + word[1:]):
+        return 'l' + word[1:]
+    before = match.string[:match.start()].rstrip('"“‘\'( ')
+    if word[0] == 'l' and len(word) > 3 and plausible_word(word[1:]) and (not before or before[-1] in '.!?:…'):
+        return 'I ' + word[1:]
+    return word
+
+
 def repair_reading(text):
-    """Undo two certain recognition slips in an English sentence."""
+    """Undo certain recognition slips in an English sentence."""
     text = re.sub(r"(?<=[A-Za-z])(['’])(?:II|Il|lI|I1|1I|1l|l1|11)(?![A-Za-z0-9])", r'\1ll', text)  # "I'II wait"
+    # A key and the "to" after it: "Press Fto open the door".
+    text = re.sub(r'\b(Press|Hold|Tap|Hit|PRESS|HOLD|TAP|HIT) ([A-Z0-9])([Tt][Oo])\b', r'\1 \2 \3', text)
+    text = re.sub(r"(?<![\w'’])l(?= [a-z]{2})", 'I', text)
     if len(text.split()) < 3:
         return text
+    text = re.sub(r"\b[Il][a-z]{2,15}\b", _capital_i, text)
     return re.sub(r"(?<![\S])[a-z]{3,16}(?=[\s.,!?;:]|$)", lambda m: _separate(m.group()), text)
 
 

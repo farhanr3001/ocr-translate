@@ -231,7 +231,7 @@ class LatinReader:
         certainty = float(np.mean([glyph[1] for glyph in letters])) if letters else 0.0
         if any(ord(glyph[0]) > 0x24f and glyph[0] not in '‘’“”–—…•·€™' for glyph in letters):
             return [], 0.0  # Chinese and other scripts: a picture taken for text.
-        body = tight(image, rect)
+        body = full_line(''.join(glyph[0] for glyph in letters), tight(image, rect), rect)
         words, word = [], []
         for glyph in glyphs + [[' ', 1.0, 1.0, 1.0]]:
             if glyph[0] != ' ':
@@ -405,7 +405,7 @@ class ArabicReader:
                 if len(entries) > 1:
                     x0, x1 = max(0, round(left * rect.w) - 3), min(rect.w, round(right * rect.w) + 3)
                     part = Rect(rect.x + x0, rect.y, max(4, x1 - x0), rect.h)
-                blocks.append(TextBlock(text, tight(image, part), confidence, standalone=len(entries) > 1
+                blocks.append(TextBlock(text, arabic_line(tight(image, part), part), confidence, standalone=len(entries) > 1
                     or len(text.split()) <= 2 and not re.search(r'[.!?؟…،]$', text)))
         return blocks
 
@@ -505,6 +505,29 @@ def tight(image, rect):
     if rows.size < 4 or columns.size < 4:
         return rect
     return Rect(rect.x + int(columns[0]), rect.y + int(rows[0]), int(columns[-1] - columns[0]) + 1, int(rows[-1] - rows[0]) + 1)
+
+
+def full_line(text, ink, found):
+    """The height of the type, whichever letters this line happens to have.
+
+    "and" is a third shorter than "gate". Paragraph lines and type sizes are
+    judged by height, so every line of one font must measure alike.
+    """
+    if not re.search('[a-z]', text):
+        return ink  # Capitals and numbers fill the same height every time.
+    tall, low = re.search('[A-Z0-9bdfhkl]', text), re.search('[gjpqy]', text)
+    above = 0 if tall else round(ink.h * (.27 if low else .38))
+    below = 0 if low else round(ink.h * (.28 if tall else .38))
+    top, bottom = max(found.y, ink.y - above), min(found.bottom, ink.bottom + below)
+    return Rect(ink.x, top, ink.w, bottom - top)
+
+
+def arabic_line(ink, found):
+    """Arabic letters differ in height far more than English ones, so most of
+    the finder's own row is the steadier measure of the type."""
+    spare = round(found.h * .1)
+    top, bottom = min(ink.y, found.y + spare), max(ink.bottom, found.bottom - spare)
+    return Rect(ink.x, top, ink.w, bottom - top)
 
 
 class ArabicOcrProvider:

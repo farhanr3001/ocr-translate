@@ -120,3 +120,58 @@ def test_a_moved_anchor_is_not_dragged_back_to_its_first_sample():
     # What used to happen: the position changed, its sample did not.
     anchors.items['a'] = Anchor(new, gray(first, old), (), float('inf'))
     assert anchors.update(second, bounds)[0], 'the mismatch this guards against'
+
+
+def test_every_line_of_a_font_measures_the_same_height():
+    from arabic_lens.bundled_reader import full_line
+    found = Rect(0, 0, 400, 40)
+    heights = [full_line(text, Rect(5, top, 300, bottom - top), found).h for text, top, bottom in (
+        ('stay by the gate', 8, 33), ('and the road is closed', 8, 27), ('on a sea or a moon', 13, 27), ('some gray pages', 13, 33))]
+    assert max(heights) <= min(heights) * 1.12
+    assert full_line('TAGGING 1/2', Rect(5, 8, 300, 19), found) == Rect(5, 8, 300, 19)
+
+
+def drawn_overlay(qt, source, text, **options):
+    from arabic_lens.config import Settings
+    from arabic_lens.overlay import TranslationOverlay
+    overlay = TranslationOverlay(Settings().overlay, text, True)
+    overlay.fit_to_source(source, **options)
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+    image = QImage(overlay.size(), QImage.Format_ARGB32)
+    image.fill(Qt.transparent)
+    overlay.render(image)
+    return overlay, image
+
+
+@pytest.mark.parametrize('height, pitch', [(18, 0), (30, 0), (44, 0), (18, 26), (30, 36)])
+def test_default_box_hides_the_words_beneath_up_to_their_corners(qt, height, pitch):
+    source = Rect(200, 200, 160, height)
+    overlay, image = drawn_overlay(qt, source, 'الوسم', max_extra=20, line_height=height, line_pitch=pitch)
+    x, y = overlay.side_margin, overlay.fit_margin
+    corners = [(x, y), (x + source.w - 1, y), (x, y + source.h - 1),
+               (x + source.w - 1, y + source.h - 1), (x + source.w // 2, y)]
+    assert all(image.pixelColor(x, y).alpha() >= 235 for x, y in corners)
+
+
+@pytest.mark.parametrize('schema', [8, 9])
+@pytest.mark.parametrize('saved, expected', [(78, 95), (None, 95), (54, 54), (100, 100), (0, 0)])
+def test_only_the_old_default_background_becomes_less_see_through(tmp_path, saved, expected, schema):
+    import json
+    from arabic_lens.config import SettingsService
+    overlay = {'font_size': 27} | ({} if saved is None else {'background_opacity': saved})
+    (tmp_path / 'settings.json').write_text(json.dumps({'schema_version': schema, 'overlay': overlay}), encoding='utf-8')
+    service = SettingsService(tmp_path)
+    assert service.settings.overlay.background_opacity == expected and service.settings.overlay.font_size == 27
+    service.settings.overlay.background_opacity = 78  # Chosen after the change: kept.
+    service.save()
+    assert SettingsService(tmp_path).settings.overlay.background_opacity == 78
+
+
+def test_a_heading_is_covered_evenly_and_a_wrapped_label_goes_on_below(qt):
+    source = Rect(200, 200, 160, 30)
+    heading, _ = drawn_overlay(qt, source, 'الوسم', max_extra=20, line_height=30)
+    above, below = heading.fit_margin, heading.height() - source.h - heading.fit_margin
+    assert above >= 2 and abs(above - below) <= 1 and heading.side_margin == 2
+    label, _ = drawn_overlay(qt, Rect(200, 200, 60, 30), 'إبقاء الهدف في وسط الشاشة دائمًا', max_extra=0, line_height=30)
+    assert label.height() > 60 and label.fit_margin == 2

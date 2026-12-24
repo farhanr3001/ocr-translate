@@ -149,13 +149,23 @@ class ArabicSurface(QWidget):
         self.setFixedSize(width, max(height, round(self.document.size().height()) + padding * 2))
         self.source_box_height = height
 
+    @property
+    def side_margin(self):
+        """Left and right of the covered words, whatever the rows need above."""
+        return 2 if self.single_source_row else self.fit_margin
+
+    def _covering_radius(self):
+        """Corners round enough to look soft, never so round that the corner of
+        the first or last covered letter shows outside them."""
+        return min(self.appearance.radius, int((self.fit_margin - .5) / (1 - math.sqrt(.5))))
+
     def _fit_lines(self, source, max_extra, line_font, line_height):
         """A wrapped source paragraph: same type size as its own lines, using
         spare width so the Arabic needs no more lines than the English."""
         from dataclasses import replace
         self.fit_margin = 2
         padding = 0  # Lines of Arabic at the source size already fill the box.
-        self.appearance = replace(self.appearance, padding=padding)
+        self.appearance = replace(self.appearance, padding=padding, radius=self._covering_radius())
         font = self.document.defaultFont()
         font.setPixelSize(line_font)
         self.document.setDefaultFont(font)
@@ -178,7 +188,7 @@ class ArabicSurface(QWidget):
         from dataclasses import replace
         self.fit_margin = 2
         padding = min(self.appearance.padding, 1)
-        self.appearance = replace(self.appearance, padding=padding)
+        self.appearance = replace(self.appearance, padding=padding, radius=self._covering_radius())
         font = self.document.defaultFont()
         font.setPixelSize(line_font)
         self.document.setDefaultFont(font)
@@ -200,11 +210,19 @@ class ArabicSurface(QWidget):
         self.setFixedSize(max(width, source.w + self.fit_margin * 2), height)
         self.source_box_height = source.h + self.fit_margin * 2
         self.single_line = True
+        self._centre_row()
+
+    def _centre_row(self):
+        """One row taller than the words it covers reaches out evenly above and
+        below them. Wrapped rows start at the words and go on below."""
+        rows = self.document.size().height() / max(1.0, QFontMetricsF(self.document.defaultFont()).height())
+        self.fit_margin = max(2, 2 + (self.height() - self.source_box_height) // 2) if rows < 1.6 else 2
 
     def _fit_pitched_line(self, source, max_extra, line_font, line_pitch):
         """Use the neighboring row's actual pitch for a Replace overlay."""
         from dataclasses import replace
-        self.fit_margin = 0
+        # Spare height goes to both sides, so neither edge grazes the letters.
+        self.fit_margin = min(2, max(0, line_pitch - source.h) // 2)
         self.compact_line = self.single_line = True
         self.appearance = replace(self.appearance, padding=0,
                                   radius=min(self.appearance.radius, 2))
@@ -224,7 +242,7 @@ class ArabicSurface(QWidget):
         width = max(source.w, min(widest, math.ceil(self.document.idealWidth())))
         self.document.setTextWidth(max(width, math.ceil(self.document.idealWidth())))
         self.source_box_height = height
-        self.setFixedSize(width, height)
+        self.setFixedSize(width + self.side_margin * 2, height)
 
     def limit_right(self, max_width):
         """Keep a fitted overlay within `max_width`, shrinking type if needed
@@ -246,6 +264,8 @@ class ArabicSurface(QWidget):
             self.document.setTextWidth(max_width - padding * 2)
             self.setFixedSize(max_width, max(getattr(self, 'source_box_height', 0),
                                              round(self.document.size().height()) + padding * 2))
+            if self.single_source_row:
+                self._centre_row()
             self.update()
             return
         font = self.document.defaultFont()
@@ -318,7 +338,10 @@ class ArabicSurface(QWidget):
         background.setAlpha(round(a.background_opacity * 2.55))
         p.setPen(QPen(QColor(a.border_color), a.border_width) if a.border_width else Qt.NoPen)
         p.setBrush(background)
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), a.radius, a.radius)
+        # The half pixel centres a border line; without one it would only leave
+        # a see-through edge.
+        inset = .5 if a.border_width else 0
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(inset, inset, -inset, -inset), a.radius, a.radius)
         if getattr(self, 'collapsed', False):
             p.setPen(QColor(a.text_color))
             p.setFont(QFont('Segoe UI', 10))
@@ -326,9 +349,10 @@ class ArabicSurface(QWidget):
             return
         if self.compact_line:
             document = self.document.size()
-            sx = min(1.0, self.width() / max(1.0, document.width()))
+            inside = max(1, self.width() - self.side_margin * 2)
+            sx = min(1.0, inside / max(1.0, document.width()))
             sy = min(1.0, self.height() / max(1.0, document.height()))
-            p.translate(0, (self.height() - document.height() * sy) / 2)
+            p.translate(self.side_margin, (self.height() - document.height() * sy) / 2)
             p.scale(sx, sy)
         else:
             p.translate(a.padding, max(a.padding, (self.height() - self.document.size().height()) / 2) if self.fitted else a.padding)
@@ -567,7 +591,7 @@ class OverlayManager:
             overlay.fit_to_source(source, max_extra=max(0, min(160 if line else 80, room - 8)),
                                   line_height=line, line_pitch=pitch)
             if right_limit is not None:
-                overlay.limit_right(right_limit - (source.x - overlay.fit_margin) - 1)
+                overlay.limit_right(right_limit - (source.x - overlay.side_margin) - 1)
             # Never grow down over the next line of text or another overlay
             # (wrapped chat messages, stacked dialogue): use spare width first,
             # then smaller type, before taking more height.
@@ -576,14 +600,14 @@ class OverlayManager:
             bottom = column_limit_below(source, others)
             if bottom is not None and (overlay.paragraph or not getattr(overlay, 'single_line', False)):
                 top = source.y - overlay.fit_margin
-                left = source.x - overlay.fit_margin
+                left = source.x - overlay.side_margin
                 width_limit = right_limit - left - 1 if right_limit is not None else overlay.width() + 80
                 width_limit = min(width_limit, bounds.right - 10 - left)
                 overlay.limit_height(bottom - top - 1, max(overlay.width(), width_limit))
         occupied = [Rect(w.x(), w.y(), w.width(), w.height()) for w in self.windows.values() if w.isVisible() and not w.closing]
         occupied += avoid
         if a.position == 'Replace':
-            rect = side(Rect(max(bounds.x, min(source.x - overlay.fit_margin, bounds.right - overlay.width())),
+            rect = side(Rect(max(bounds.x, min(source.x - overlay.side_margin, bounds.right - overlay.width())),
                 max(bounds.y, min(source.y - overlay.fit_margin, bounds.bottom - overlay.height())), overlay.width(), overlay.height()))
         elif replacing and not restyle and a.position == previous.appearance.position:
             # Keep a growing line's subtitle where the reader already looks.
@@ -624,11 +648,11 @@ class OverlayManager:
             if overlay.y() != source.y - overlay.fit_margin or overlay.y() + overlay.height() <= overlay_top:
                 continue
             room = max(source.h, overlay_top - source.y)
-            extra = max(0, overlay.width() - source.w)
+            extra = max(0, overlay.width() - source.w - overlay.side_margin * 2)
             overlay._fit_pitched_line(source, extra, overlay.document.defaultFont().pixelSize(), room)
             bounds = screen.availableGeometry()
-            left = source.x if overlay.rtl else source.right - overlay.width()
-            overlay.move(max(bounds.left(), min(left, bounds.right() + 1 - overlay.width())), source.y)
+            left = source.x - overlay.side_margin if overlay.rtl else source.right + overlay.side_margin - overlay.width()
+            overlay.move(max(bounds.left(), min(left, bounds.right() + 1 - overlay.width())), source.y - overlay.fit_margin)
 
     def _expired(self, key, overlay):
         """A timed overlay ended; forget its bookkeeping like a removal."""
