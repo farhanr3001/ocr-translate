@@ -624,6 +624,19 @@ class OverlayManager:
         return (0 if above else math.ceil(max(icon.above for icon in icons) / scale),
                 0 if below else math.ceil(max(icon.below for icon in icons) / scale))
 
+    @staticmethod
+    def _lift(icons, box, source, avoid, drawn, line, scale):
+        """How far to move a box up so that no edge of an icon shows above it: a
+        few pixels at most, still covering everything, and only into space that
+        the row above does not need for its own type size."""
+        top = source.y - math.ceil(max(icon.above for icon in icons) / scale)
+        bottom = source.bottom + math.ceil(max(icon.below for icon in icons) / scale)
+        above = lambda r: r.x < box.right and box.x < r.right and r.y < source.y
+        rows = [r.bottom for r in drawn if above(r)]
+        rows += [r.y + max(r.h, round(line * 1.5)) for r in avoid if above(r) and not any(r.overlap(w) for w in drawn)]
+        lift = min(box.y - top, box.bottom - bottom)
+        return lift if 0 < lift <= 4 and box.y - lift >= max(rows, default=0) else 0
+
     def show(self, result, restyle=False):
         if result.id in self.dismissed:
             return
@@ -713,6 +726,8 @@ class OverlayManager:
         if a.position == 'Replace':
             rect = side(Rect(max(bounds.x, min(source.x - overlay.side_margin, bounds.right - overlay.width())),
                 max(bounds.y, min(source.y - overlay.fit_margin, bounds.bottom - overlay.height())), overlay.width(), overlay.height()))
+            if result.icons:
+                rect = Rect(rect.x, rect.y - self._lift(result.icons, rect, source, avoid, others[len(avoid):], line, scale), rect.w, rect.h)
         elif replacing and not restyle and a.position == previous.appearance.position:
             # Keep a growing line's subtitle where the reader already looks.
             rect = Rect(previous.x(), previous.y(), overlay.width(), overlay.height())
