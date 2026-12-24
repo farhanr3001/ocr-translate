@@ -3,6 +3,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import os
 import sys
+import time
 import winreg
 import numpy as np
 from .models import Rect
@@ -268,15 +269,27 @@ class PreviewCaptureService(CaptureService):
     """Reuse a 320×180 DIB; never allocate a full desktop frame for idle checks."""
     def __init__(self):
         super().__init__()
+        self.changes, self.held = None, {}  # A ScreenChanges, set by Watch.
         # BLACKONWHITE's bitwise shrink can erase thin white text on dark games.
         # HALFTONE preserves its contribution in the small change preview.
         gdi32.SetStretchBltMode(self.dc, 4)
         gdi32.SetBrushOrgEx(self.dc, 0, 0, None)
 
     def capture(self, rect):
+        # Shrinking the whole desktop is the largest cost of watching a still
+        # page. Skip it while Windows reports no change there, but never for
+        # longer than half a second.
+        now = time.monotonic()
+        at, image = self.held.get(rect, (0, None))
+        if image is not None and now - at < .5 and self.changes.quiet(rect, at):
+            return image
         super().capture(Rect(rect.x, rect.y, 320, 180))
         if not gdi32.StretchBlt(self.dc, 0, 0, 320, 180, self.screen,
                 rect.x, rect.y, rect.w, rect.h, 0x00CC0020 | 0x40000000):
             raise OSError('Screen capture unavailable')
         gdi32.GdiFlush()
+        if self.changes is not None:
+            if len(self.held) > 24:
+                self.held.clear()
+            self.held[rect] = now, self.buffer.copy()
         return self.buffer

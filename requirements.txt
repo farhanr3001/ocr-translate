@@ -5,6 +5,7 @@ opencv-python-headless==5.0.0.93
 httpx==0.28.1
 ctranslate2==4.8.2
 sentencepiece==0.2.1
+onnxruntime==1.23.2
 winrt-runtime==3.2.1
 winrt-Windows.Foundation==3.2.1
 winrt-Windows.Foundation.Collections==3.2.1

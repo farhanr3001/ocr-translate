@@ -15,6 +15,7 @@ from .app_catalog import AppBlockService
 from .anchors import VisualAnchors
 from .languages import source_of
 from .scene import TextScene
+from .screen_changes import ScreenChanges
 from .readings import background_moves, believable, numbers, partial_reread, same_line_reread, swap_numbers, text_appeared, words_remain
 
 log = logging.getLogger(__name__)
@@ -354,7 +355,10 @@ class Engine(QObject):
         winrt.runtime.init_apartment(winrt.runtime.ApartmentType.MULTI_THREADED)
         asyncio.set_event_loop(self.loop)
         self.capture = CaptureService()
+        self.screen_changed = asyncio.Event()
+        self.changes = ScreenChanges(lambda: self.loop.call_soon_threadsafe(self.screen_changed.set))
         self.preview_capture = PreviewCaptureService()
+        self.preview_capture.changes = self.changes
         self.ocr = None
         self.ocr_lock = asyncio.Lock()
         from .offline import TranslationProvider
@@ -376,6 +380,7 @@ class Engine(QObject):
         try:
             self.loop.run_forever()
         finally:
+            self.changes.stop()
             self.capture.close()
             self.preview_capture.close()
             winrt.runtime.uninit_apartment()
@@ -487,9 +492,12 @@ class Engine(QObject):
         self.watch_cleared.emit()
         self.watch_changed.emit(enabled)
         if enabled:
+            self.changes.start()
             self.watcher = asyncio.create_task(self._watch_loop())
             if self.fast_watch_removal:
                 self.retire_probe = asyncio.create_task(self._probe_watch_sources())
+        else:
+            self.changes.stop()
 
     def _cancel_jobs(self):
         for task in self.jobs.values():
@@ -593,7 +601,7 @@ class Engine(QObject):
                                 state['preview'] = None
                 fast_watch = self.fast_watch and self.settings.provider == 'Built-in offline' and self.settings.scan_ms == 500
                 interval = 100 if fast_watch else min(self.settings.scan_ms, 250)
-                await asyncio.sleep(max(.05, interval / 1000 - (time.monotonic() - started)))
+                await Engine._until_next_look(self, max(.05, interval / 1000 - (time.monotonic() - started)), zones, started)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -862,6 +870,21 @@ class Engine(QObject):
                 continue
             segment.rect = Rect(new.x - bounds.x, new.y - bounds.y, segment.rect.w, segment.rect.h)
             self.source_moved.emit(key, new)
+
+    async def _until_next_look(self, seconds, zones, started):
+        """Wait for the next look, or until something changes on a still screen."""
+        changes, until = getattr(self, 'changes', None), time.monotonic() + seconds
+        if changes is None or not zones or not all(changes.quiet(zone, started - .15) for zone in zones):
+            await asyncio.sleep(seconds)  # A video or game: look on the clock.
+            return
+        while (left := until - time.monotonic()) > 0:
+            self.screen_changed.clear()
+            try:
+                await asyncio.wait_for(self.screen_changed.wait(), left)
+            except asyncio.TimeoutError:
+                return
+            if not all(changes.quiet(zone, started) for zone in zones):
+                return
 
     async def _probe_watch_sources(self):
         """Confirm strong changes to visible text without waiting for OCR."""
