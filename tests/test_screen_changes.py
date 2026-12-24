@@ -62,17 +62,22 @@ def preview(monkeypatch):
 
 def test_a_still_screen_is_looked_at_twice_a_second_at_most(preview, monkeypatch):
     service, looks = preview
-    service.changes.quiet = lambda rect, since: True
+    service.changes.quiet = lambda rect, since: since >= 98
     clock = [100.0]
     monkeypatch.setattr('arabic_lens.windows.time', SimpleNamespace(monotonic=lambda: clock[0]))
     for _ in range(10):
         assert service.capture(ZONE).shape == (180, 320, 4)
         clock[0] += .1
     assert len(looks) == 2
+    clock[0] = 110.0  # Still for more than five seconds: once a second is enough.
+    for _ in range(30):
+        service.capture(ZONE)
+        clock[0] += .1
+    assert len(looks) == 5
     service.changes.quiet = lambda rect, since: False
     service.capture(ZONE)
     service.capture(ZONE)
-    assert len(looks) == 4
+    assert len(looks) == 7
 
 
 def test_without_reports_every_look_is_real(preview):
@@ -121,3 +126,42 @@ def test_a_pc_without_change_reports_keeps_working(monkeypatch):
     time.sleep(.1)
     assert not changes.quiet(ZONE, time.monotonic())
     changes.stop()
+
+
+@pytest.mark.parametrize('still', [True, False])
+def test_checks_of_shown_text_rest_on_a_still_screen_and_wake_with_it(still):
+    looks = []
+
+    async def scenario():
+        changes, now = watching(10, *([] if still else [(.02, ZONE)]))
+        class Scene:
+            segments = {'a': SimpleNamespace(shown_key='a', key='a', followed=0, pixels=None)}
+        zone = {'bounds': ZONE, 'scene': Scene()}
+        picture = np.zeros((180, 320, 4), np.uint8)
+
+        def capture(_):
+            looks.append(time.monotonic() - now)
+            return picture
+        engine = SimpleNamespace(watch=True, changes=changes, screen_changed=asyncio.Event(), zone_states={0: zone},
+                                 preview_capture=SimpleNamespace(capture=capture),
+                                 capture=SimpleNamespace(capture=lambda _: picture), _masked=lambda image, _: (image, []))
+
+        def appear():
+            changes.recent.append((time.monotonic(), ZONE))
+            engine.screen_changed.set()
+        asyncio.get_running_loop().call_later(.6, appear)
+        asyncio.get_running_loop().call_later(1, lambda: setattr(engine, 'watch', False))
+        await Engine._probe_watch_sources(engine)
+    asyncio.run(scenario())
+    assert (sum(at < .55 for at in looks) <= 2) is still
+    assert sum(.6 <= at < .9 for at in looks) >= 3  # A change is looked at right away, again and again.
+
+
+@pytest.mark.parametrize('limit', [12, 24, 32])
+def test_changed_pixels_are_found_exactly(limit):
+    from arabic_lens.engine import different
+    random = np.random.default_rng(limit)
+    before = random.integers(0, 256, (90, 160, 4), np.uint8)
+    after = np.clip(before.astype(int) + random.integers(-limit - 3, limit + 4, before.shape), 0, 255).astype(np.uint8)
+    slow = np.any(np.abs(after.astype(int) - before.astype(int)) > limit, axis=2)
+    assert np.array_equal(different(after[5:80, 7:150], before[5:80, 7:150], limit), slow[5:80, 7:150])

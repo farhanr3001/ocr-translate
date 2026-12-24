@@ -19,7 +19,8 @@ import time
 from difflib import SequenceMatcher
 from pathlib import Path
 
-SECONDS = 27
+SECONDS = 27  # The scenery moves for this long,
+STILL = 16  # then stands still, as a page does. The last ten seconds of it show the cost of waiting.
 WHITE, CYAN, YELLOW = '#f4f4f4', '#36e0d0', '#ffd84a'
 # text, first and last second, place as a share of the screen, size, font, colour, speed in px/s
 TEXTS = [
@@ -30,6 +31,7 @@ TEXTS = [
     ('PROCEED TO SECOND TARGET', 12, 22, .18, .45, 22, 'Bahnschrift', CYAN, 45),
     ('Your weapon needs repair', 17, 23, .70, .12, 18, 'Segoe UI', WHITE, 0),
     ('Press any button', 18.5, 24, .44, .76, 26, 'Segoe UI Semibold', WHITE, 0),
+    ('This picture stands still now.', 27, 44, .38, .60, 28, 'Segoe UI', WHITE, 0),
 ]
 
 
@@ -108,8 +110,15 @@ def game(out):
     screen.activateWindow()
     (out / 'start.json').write_text(json.dumps(begun))
 
+    settled = []
+
     def tick():
-        if time.perf_counter() - begun[0] > SECONDS:
+        if time.perf_counter() - begun[0] > SECONDS + .5 and not settled:
+            settled.append(True)
+            screen.update()
+        if settled and time.perf_counter() - begun[0] <= SECONDS + STILL:
+            return
+        if settled:
             (out / 'frames.json').write_text(json.dumps(frames))
             app.quit()
         screen.update()
@@ -117,6 +126,19 @@ def game(out):
     timer.timeout.connect(tick)
     timer.start(33)
     app.exec()
+
+
+def memory():
+    """Megabytes this process keeps for itself."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [('cb', wintypes.DWORD), ('faults', wintypes.DWORD)] + [(f'n{i}', ctypes.c_size_t) for i in range(9)]
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    ctypes.windll.psapi.GetProcessMemoryInfo(wintypes.HANDLE(ctypes.windll.kernel32.GetCurrentProcess()), ctypes.byref(counters), counters.cb)
+    return round(counters.n8 / 1e6)
 
 
 def lens(out):
@@ -138,7 +160,7 @@ def lens(out):
         now = time.perf_counter()
         looks.append([now, [[key, manager.results[key].source, manager.results[key].arabic, w.x(), w.y(), w.width(), w.height()]
                             for key, w in list(manager.windows.items()) if w.isVisible() and not w.closing and key in manager.results]])
-        cpu.append([now, time.process_time()])
+        cpu.append([now, time.process_time(), memory()])
 
     def finish():
         (out / 'looks.json').write_text(json.dumps(dict(looks=looks, cpu=cpu), ensure_ascii=False), encoding='utf-8')
@@ -149,7 +171,7 @@ def lens(out):
     timer.timeout.connect(look)
     timer.start(50)
     (out / 'ready').write_text('')
-    QTimer.singleShot((SECONDS + 9) * 1000, finish)
+    QTimer.singleShot((SECONDS + STILL + 9) * 1000, finish)
     qt.exec()
 
 
@@ -190,9 +212,11 @@ def judge(out):
         for o in overlays:
             if all(alike(o[1], entry[0]) <= .75 for entry in TEXTS) and 0 <= moment - begun:
                 extra.setdefault(o[1], moment - begun)
-    times = [c for c in record['cpu'] if 0 <= c[0] - begun <= SECONDS]
+    def cores(first, last):
+        times = [c for c in record['cpu'] if first <= c[0] - begun <= last]
+        return round((times[-1][1] - times[0][1]) / (times[-1][0] - times[0][0]), 3)
     result = dict(windows=sys.getwindowsversion().build, screen=[width, height], frames=json.loads((out / 'frames.json').read_text())[0],
-                  cores=round((times[-1][1] - times[0][1]) / (times[-1][0] - times[0][0]), 2), extra={k: round(v, 1) for k, v in extra.items()}, texts=rows)
+                  cores=cores(0, SECONDS), cores_still=cores(SECONDS + STILL - 10, SECONDS + STILL), megabytes=max(c[2] for c in record['cpu']), extra={k: round(v, 1) for k, v in extra.items()}, texts=rows)
     result['success'] = all(row['after'] is not None and row['covered'] >= .9 and row['gone'] <= 3 for row in rows)
     (out / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding='utf-8')
     return result

@@ -49,6 +49,12 @@ def whole_screen_tiles(bounds, preview_shape):
             yield core, padded, (px0, py0, px1, py1)
 
 
+def different(current, previous, limit):
+    """1 where any channel of two captures differs by more than `limit`, else 0."""
+    import cv2
+    return cv2.bitwise_not(cv2.inRange(cv2.absdiff(current, previous), (0,) * 4, (limit,) * 4)) & 1
+
+
 def dirty_capture_rects(previous, current, bounds, preview_bounds=None, tracked=()):
     """Map changed preview islands to small physical OCR crops.
 
@@ -61,7 +67,7 @@ def dirty_capture_rects(previous, current, bounds, preview_bounds=None, tracked=
 
     if previous is None:
         return [bounds]
-    mask = np.any(np.abs(current.astype(np.int16) - previous.astype(np.int16)) > 12, axis=2).astype(np.uint8)
+    mask = different(current, previous, 12)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
         cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3)))
     _, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -611,6 +617,8 @@ class Engine(QObject):
                                 state['preview'] = None
                 fast_watch = self.fast_watch and self.settings.provider == 'Built-in offline' and self.settings.scan_ms == 500
                 interval = 100 if fast_watch else min(self.settings.scan_ms, 250)
+                if Engine._calm(self, zones, 5):
+                    interval = max(interval, 300)  # A change still ends the wait at once.
                 await Engine._until_next_look(self, max(.05, interval / 1000 - (time.monotonic() - started)), zones, started)
         except asyncio.CancelledError:
             raise
@@ -630,7 +638,7 @@ class Engine(QObject):
         if state.get('urgent_ocr'):
             return 0
         if prior is not None and preview is not None:
-            pixels = np.count_nonzero(np.any(np.abs(preview.astype(np.int16) - prior) > 12, axis=2))
+            pixels = np.count_nonzero(different(preview, prior, 12))
             if 8 <= pixels <= preview.shape[0] * preview.shape[1] * .18:
                 return 1
         return 2
@@ -673,15 +681,14 @@ class Engine(QObject):
         local_change = False
         changed = first_frame
         if not first_frame:
-            difference = np.abs(preview.astype(np.int16) - previous_preview)
-            pixels = np.count_nonzero(np.any(difference > 12, axis=2))
+            pixels = np.count_nonzero(different(preview, previous_preview, 12))
             changed = pixels >= changed_pixels
             local_change = changed and pixels <= preview.shape[0] * preview.shape[1] * .18
             # A few strong pixels can be the final characters after an edit.
             # Weak noise still needs the ordinary full-preview threshold.
             if (not changed and now - state.get('last_visual_change', float('-inf')) < .75
                     and any(segment.line_height <= 12 for segment in scene.segments.values())):
-                changed = np.count_nonzero(np.any(difference > 32, axis=2)) >= 4
+                changed = np.count_nonzero(different(preview, previous_preview, 32)) >= 4
         if changed and not first_frame and not local_change:
             # Most of the area keeps changing: a game or video, not a page
             # that scrolled once. Its text goes to the bundled reader.
@@ -691,7 +698,7 @@ class Engine(QObject):
         if changed:
             image = self.capture.capture(bounds).copy()
             image, state['protected'] = self._masked(image, bounds)
-            state['preview'] = preview.astype(np.int16)
+            state['preview'] = preview.copy()
             state['earlier'] = state.get('image')
             state['verify_count'] = 0
             state['image'] = image
@@ -820,7 +827,7 @@ class Engine(QObject):
             before = image[absolute.y - bounds.y:absolute.bottom - bounds.y, absolute.x - bounds.x:absolute.right - bounds.x]
             if before.shape != current.shape:
                 continue
-            if np.count_nonzero(np.any(np.abs(current.astype(np.int16) - before.astype(np.int16)) > 24, axis=2)) > 4:
+            if np.count_nonzero(different(current, before, 24)) > 4:
                 image[absolute.y - bounds.y:absolute.bottom - bounds.y, absolute.x - bounds.x:absolute.right - bounds.x] = current
                 changed.append(absolute)
         if changed:
@@ -902,6 +909,11 @@ class Engine(QObject):
                 self.source_moved.emit(segment.id, absolute)
         return True
 
+    def _calm(self, zones, seconds):
+        """Windows reported no change in any of these areas for that long."""
+        changes, since = getattr(self, 'changes', None), time.monotonic() - seconds
+        return changes is not None and bool(zones) and all(changes.quiet(zone, since) for zone in zones)
+
     async def _until_next_look(self, seconds, zones, started):
         """Wait for the next look, or until something changes on a still screen."""
         changes, until = getattr(self, 'changes', None), time.monotonic() + seconds
@@ -935,6 +947,13 @@ class Engine(QObject):
                 suspects.clear()
                 previews.clear()
                 continue
+            # Every overlay has been checked several times since the screen last
+            # changed: wait for the next change, looking twice a second anyway.
+            areas = [zone['bounds'] for zone in zones]
+            if not suspects and Engine._calm(self, areas, 1 + .15 * len(zones)):
+                await Engine._until_next_look(self, .45, areas, time.monotonic())
+                if not self.watch:
+                    return
             live_scenes = {zone['scene'] for zone in zones}
             previews = {scene: image for scene, image in previews.items() if scene in live_scenes}
             sliding = [zone for zone in zones if any(time.monotonic() - s.followed < .6
@@ -1384,7 +1403,7 @@ class Engine(QObject):
         if prior is not None and state.get('image') is prior and segment.line_height <= 12:
             before, after = crop(prior, area), crop(frame, area)
             if before is not None and after is not None and before.shape == after.shape:
-                changed = np.count_nonzero(np.any(np.abs(after.astype(np.int16) - before.astype(np.int16)) > 24, axis=2))
+                changed = np.count_nonzero(different(after, before, 24))
                 if changed > 4:
                     row = Rect(bounds.x + area.x, bounds.y + area.y, area.w, area.h)
                     state['image'] = frame
@@ -1690,9 +1709,9 @@ class Engine(QObject):
                     break
                 preview, _ = self._masked(self.preview_capture.capture(bounds).copy(), bounds)
                 import numpy as np
-                if previous is None or previous.shape != preview.shape or np.count_nonzero(np.any(
-                        np.abs(preview.astype(np.int16) - previous) > 12, axis=2)) >= 3:
-                    previous = preview.astype(np.int16)
+                if previous is None or previous.shape != preview.shape or np.count_nonzero(
+                        different(preview, previous, 12)) >= 3:
+                    previous = preview.copy()
                     image, protected = self._masked(self.capture.capture(bounds).copy(), bounds)
                     await self._follow_manual_sources(image, bounds, protected)
         except asyncio.CancelledError:

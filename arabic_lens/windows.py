@@ -278,10 +278,11 @@ class PreviewCaptureService(CaptureService):
     def capture(self, rect):
         # Shrinking the whole desktop is the largest cost of watching a still
         # page. Skip it while Windows reports no change there, but never for
-        # longer than half a second.
+        # longer than half a second, or a second once it has been still for five.
         now = time.monotonic()
         at, image = self.held.get(rect, (0, None))
-        if image is not None and now - at < .5 and self.changes.quiet(rect, at):
+        if (image is not None and now - at < 1 and self.changes.quiet(rect, at)
+                and (now - at < .5 or self.changes.quiet(rect, now - 5))):
             return image
         super().capture(Rect(rect.x, rect.y, 320, 180))
         if not gdi32.StretchBlt(self.dc, 0, 0, 320, 180, self.screen,
