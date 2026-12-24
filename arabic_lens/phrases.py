@@ -63,7 +63,7 @@ PHRASES = {
     'please wait': 'يُرجى الانتظار', 'connection lost': 'انقطع الاتصال', 'reconnecting': 'جارٍ إعادة الاتصال',
     'waiting for players': 'في انتظار اللاعبين', 'searching for players': 'جارٍ البحث عن لاعبين',
     'looking for group': 'البحث عن مجموعة', 'match found': 'تم العثور على مباراة', 'your turn': 'دورك',
-    'press start': 'اضغط زر البدء', 'press start to begin': 'اضغط زر البدء للمتابعة',
+    'hold': 'اضغط مطولاً', 'press start': 'اضغط زر البدء', 'press start to begin': 'اضغط زر البدء للمتابعة',
     'objective complete': 'اكتمل الهدف', 'objective completed': 'اكتمل الهدف', 'objective failed': 'فشل الهدف',
     'mission complete': 'اكتملت المهمة', 'mission completed': 'اكتملت المهمة', 'mission accomplished': 'أُنجزت المهمة',
     'mission failed': 'فشلت المهمة', 'quest complete': 'اكتملت المهمة', 'quest completed': 'اكتملت المهمة',
@@ -105,11 +105,66 @@ PHRASES = {
 }
 
 KEY = (r"\[[^\]]{1,12}\]|[A-Z0-9@©®○◯△□×+]{1,2}|[LR][123BT]|[LRM]MB|F1[0-2]"
-       r"|(?i:space(?:\s?bar)?|shift|ctrl|alt|tab|enter|esc(?:ape)?|start)")
+       r"|(?i:(?:left|right)\s+(?:shi?f?t|ctrl|control|alt)|space(?:\s?bar)?|shift|ctrl|alt|tab|enter|esc(?:ape)?|start)")
 KEYS = '(?:' + KEY + r')(?:\s*(?:/|\+|(?i:or|and))\s*(?:' + KEY + '))*'
 PROMPT = re.compile(r"\s*((?i:press and hold|hold down|hold|press|tap))\s+(?:(" + KEYS + r")\s+)?(?i:to)\s+([A-Za-z][A-Za-z' ]*?)\s*([.!]?)\s*")
 VERBS = {'press': 'اضغط', 'tap': 'انقر', 'hold': 'اضغط مطولاً', 'hold down': 'اضغط مطولاً', 'press and hold': 'اضغط مطولاً'}
 STOP = re.compile(r'\s*(.+?)\s*(\.{2,}|[.!?…:]|)\s*', re.S)
+
+
+# A line of a game's list of controls: "Sprint Left Shift", "Jump Space".
+# Keys keep the name printed on them. ("Shit": the reader's slip for "Shift".)
+SIDE_KEY = r"(?i:left|right)\s+(?i:shi?f?t|ctrl|control|alt)"
+WORD_KEY = r"(?i:space(?:\s?bar)?|shift|ctrl|alt|tab|enter|esc(?:ape)?)"  # Also everyday words.
+SURE_KEY = SIDE_KEY + r"|[LRM]MB|F1[0-2]|F[1-9]"
+IN_BRACKETS = r"\[\s*(?:" + SURE_KEY + '|' + WORD_KEY + r"|[A-Z0-9])\s*\]"
+HINT = re.compile(r"\s*([A-Za-z][A-Za-z' ]*?)\s*[:–-]?\s*(?:\s((?i:hold|press|tap))\s+)?"
+                  r"(" + IN_BRACKETS + r"|\b(?:" + SURE_KEY + '|' + WORD_KEY + r"|[B-HJ-Z]))\s*")
+HOLD_KEY = re.compile(r"\s*(?i:press and hold|hold)\s+(" + IN_BRACKETS + '|' + SURE_KEY + '|' + WORD_KEY + r"|[LR][123BT]|[B-HJ-Z])\s*")
+KEY_FIRST = re.compile(r"\s*(" + IN_BRACKETS + r")\s*[:–-]?\s*([A-Za-z][A-Za-z' ]*?)\s*")
+PRESSED = re.compile(r"\s*([^\[\]()]*[A-Za-z][^\[\]()]*?)\s*(?:[\[(]\s*((?i:hold|press|tap))\s*[\])]?|\b((?i:hold|press|tap))\s*[\])])\s*")
+PRESSED_FIRST = re.compile(r"\s*[\[(]\s*((?i:hold|press|tap))\s*[\])]\s*([^\[\]()]*[A-Za-z][^\[\]()]*?)\s*")
+# Actions no one says before "tab", "space" or "enter" in any other sense.
+MOVES = set("""jump, double jump, crouch, go prone, prone, sprint, run, walk, dash, dodge, roll, climb, climb up, vault, swim,
+    dive, glide, sneak, aim, shoot, reload, attack, block, parry, interact, continue, skip, confirm, respawn, ready up,
+    pause, resume, brake, accelerate, dismount, heal, revive, equip, slide""".replace('\n', ' ').split(','))
+MOVES = {' '.join(move.split()) for move in MOVES}
+MEASURE = re.compile(r'\s*(\d+(?:[.,]\d+)?)\s?((?i:in|ft|lbs?|oz))\.?\s*')
+UNITS = {'in': 'بوصة', 'ft': 'قدم', 'lb': 'رطل', 'lbs': 'رطل', 'oz': 'أونصة'}
+
+
+def _named(action):
+    """What a control does as a label: "للقفز" (to jump) as "القفز"."""
+    arabic = ACTIONS.get(_plain(action))
+    if arabic is None or arabic == ACTIONS['play']:
+        return arabic and 'اللعب'
+    return 'ال' + arabic[2:] if arabic.startswith('لل') else arabic[1:]
+
+
+def _key_name(key):
+    key = re.sub(r'(?i)\b(left|right)\s+shi?f?t\b', lambda m: m.group(1) + (' SHIFT' if m.group(1).isupper() else ' Shift'), key)
+    return re.sub(r'\s+', ' ', key).strip()
+
+
+def control_hint(text):
+    """(words to translate, their settled Arabic or None, what to add before
+    and behind them) for a line that names a key or how to press it."""
+    if found := PRESSED.fullmatch(text) or PRESSED_FIRST.fullmatch(text):
+        first = found.re is PRESSED_FIRST
+        action = found.group(2 if first else 1)
+        way = f'({VERBS[_plain(found.group(1) if first else found.group(2) or found.group(3))]})'
+        words, settled, before, behind = control_hint(action) or (action, _named(action), '', '')
+        return (words, settled, f'{way} {before}', behind) if first else (words, settled, before, f'{behind} {way}')
+    if found := HINT.fullmatch(text):
+        action, way, key = found.groups()
+        settled, sure = _named(action), re.fullmatch(IN_BRACKETS + '|' + SURE_KEY, key)
+        if way and settled and not re.search(r'\b(?i:to|and|or)$', action):
+            return action, settled, '', f': {VERBS[_plain(way)]} على {_key_name(key)}'
+        if not way and (sure or settled and (len(key) == 1 or _plain(action) in MOVES)):
+            return action, settled, '', ' ' + _key_name(key)
+    if found := KEY_FIRST.fullmatch(text):
+        return found.group(2), _named(found.group(2)), _key_name(found.group(1)) + ' ', ''
+    return None
 
 
 def _plain(text):
@@ -120,11 +175,15 @@ def known_phrase(text):
     """The settled Arabic of a whole prompt or stock phrase, or None."""
     if calendar := clock(text):
         return calendar
+    if measure := MEASURE.fullmatch(text):
+        return f'{measure.group(1)} {UNITS[measure.group(2).lower()]}'
     prompt = PROMPT.fullmatch(text)
     if prompt and (action := ACTIONS.get(_plain(prompt.group(3)))):
-        key = f' على {prompt.group(2)}' if prompt.group(2) else ''
+        key = f' على {_key_name(prompt.group(2))}' if prompt.group(2) else ''
         key = re.sub(r'\s+and\s+', ' و', re.sub(r'\s+or\s+', ' أو ', key, flags=re.I), flags=re.I)
         return VERBS[_plain(prompt.group(1))] + key + ' ' + action + prompt.group(4)
+    if found := HOLD_KEY.fullmatch(text):
+        return f'{VERBS["hold"]} على {_key_name(found.group(1))}'
     phrase = STOP.fullmatch(text)
     arabic = phrase and PHRASES.get(_plain(phrase.group(1)))
     return arabic + phrase.group(2).replace('?', '؟') if arabic else None

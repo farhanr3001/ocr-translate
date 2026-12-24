@@ -6,7 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from .languages import letters_of, other, sentences, source_of
-from .phrases import known_phrase
+from .phrases import control_hint, known_phrase
 from .translation import TranslationError
 from .text import clean_translation, protected_acronyms, clean_source_text
 
@@ -156,8 +156,12 @@ class OfflineTranslationProvider:
         return await self._one(text, keep)
 
     async def _one(self, text, keep=()):
-        if self.source == 'en' and (settled := known_phrase(text)):
-            return settled
+        if self.source == 'en':
+            if settled := known_phrase(text):
+                return settled
+            if hint := control_hint(text):
+                words, settled, before, behind = hint
+                return before + (settled or await self._one(words, [token for token in keep if token in words.split()])) + behind
         cancelled = threading.Event()
         future = asyncio.get_running_loop().create_future()
         self.pending.append((text,future,cancelled,tuple(keep)))

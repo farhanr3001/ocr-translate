@@ -596,7 +596,7 @@ class Engine(QObject):
                     self._drop_watch_anchors()
                     frame_generation = self.generation
                 if active and not (self.manual and not self.manual.done()):
-                    scan_plan = []
+                    scan_plan, outer = [], {}
                     index = 0
                     tiled = any(zone.w >= 1200 and zone.h >= 650 for zone in zones)
                     for bounds in zones:
@@ -608,7 +608,8 @@ class Engine(QObject):
                                 index += sum(1 for _ in whole_screen_tiles(bounds, (180, 320)))
                                 continue
                             for core, padded, (x0,y0,x1,y1) in whole_screen_tiles(bounds,overview.shape):
-                                scan_plan.append((index,padded,overview[y0:y1,x0:x1],core,True))
+                                scan_plan.append((index,Engine._reach(self,index,padded),overview[y0:y1,x0:x1],core,True))
+                                outer[index] = bounds
                                 index += 1
                         else:
                             scan_plan.append((index,bounds,None,None,len(zones)>1 or tiled))
@@ -632,7 +633,7 @@ class Engine(QObject):
                                 owner = beneath[0]
                         try:
                             await self._scan_zone(index,bounds,owner,active[2],np,started,
-                                preview=preview,core=core,multiple=multiple)
+                                preview=preview,core=core,multiple=multiple,outer=outer.get(index))
                         except OSError:
                             # Retry this unit next tick. Keep Watch and the other
                             # units running through a temporary capture failure.
@@ -689,7 +690,7 @@ class Engine(QObject):
         return image, fill_own_overlays(image, bounds, rects)
 
     async def _scan_ocr_zone(self, index, bounds, hwnd, title, np, started,
-            preview=None, core=None, multiple=None):
+            preview=None, core=None, multiple=None, outer=None):
         """Keep one Watch unit's on-screen text and Arabic overlays in sync.
 
         A cheap preview detects pixel changes. Changed areas, widened to whole
@@ -706,8 +707,11 @@ class Engine(QObject):
             'scene': TextScene('watch-' + namespace)})
         scene = state['scene']
         state['namespace'] = namespace
+        if state.get('bounds', bounds) != bounds:
+            Engine._rebase(self, state, state['bounds'], bounds)
         state['bounds'] = bounds
         state['core'] = core
+        state['outer'] = outer
         if preview is None:
             preview = self.preview_capture.capture(bounds)
         preview, _ = self._masked(preview.copy(), bounds)
@@ -980,7 +984,7 @@ class Engine(QObject):
         while self.watch:
             await asyncio.sleep(.045)
             zones = [state for state in self.zone_states.values()
-                     if state['bounds'].w * state['bounds'].h <= 1_000_000
+                     if state['bounds'].w * state['bounds'].h <= 1_100_000
                      and not state.get('protected')
                      and any(s.shown_key for s in state['scene'].segments.values())]
             if not zones:
@@ -1058,6 +1062,115 @@ class Engine(QObject):
                 state['image'] = frame
                 state['urgent_ocr'] = True
 
+    def _reach(self, index, padded):
+        """The capture area of a tile: wider while it holds a line that is."""
+        state = self.zone_states.get(index) or {}
+        reach, bounds = state.get('reach'), state.get('bounds')
+        if reach is None:
+            return padded
+        now = time.monotonic()
+        if any(bounds.x + s.rect.x < padded.x or bounds.x + s.rect.right > padded.right
+               for s in state['scene'].segments.values()):
+            state['reach_at'] = now
+        if now - state['reach_at'] > 20 or reach.intersect(padded) != padded:
+            state.pop('reach')
+            return padded
+        return reach
+
+    def _rebase(self, state, old, new):
+        """Carry a tile's text over to a wider or narrower capture area.
+
+        Everything in a scene counts from the corner of its area. Overlays stay
+        where they are; translations still under way start again.
+        """
+        dx, dy = old.x - new.x, old.y - new.y
+        move = lambda r: Rect(r.x + dx, r.y + dy, r.w, r.h)
+        for segment in state['scene'].segments.values():
+            if segment.pending_key:
+                self._cancel_segment(segment)
+            block = segment.block
+            segment.block = replace(block, rect=move(block.rect), container=move(block.container) if block.container else None,
+                                    icons=shifted(block.icons, dx, dy))
+            for attribute in ('_last_line', '_lines'):
+                if hasattr(block, attribute):
+                    setattr(segment.block, attribute, getattr(block, attribute))
+            if hasattr(block, '_offset'):
+                segment.block._offset = (block._offset[0] + dx, block._offset[1] + dy)
+            if segment.shown_icons == block.icons:
+                segment.shown_icons = segment.block.icons
+            segment.rect = move(segment.rect)
+            if segment.ink is not None:
+                segment.ink = (move(segment.ink[0]), segment.ink[1])
+            segment.votes = None
+        state['ocr_lines'] = [move(r) for r in state.get('ocr_lines', [])]
+        for name in ('verified_rows', 'ocr_rows', 'confirm_frame', 'last_dirty', 'earlier', 'verify_at'):
+            state.pop(name, None)
+        state['preview'] = state['image'] = None  # Read the new area in full.
+
+    @staticmethod
+    def _widen(state, span, line, now):
+        """Let this tile capture enough to read a line of that extent whole."""
+        area = state.get('reach') or state['bounds']
+        x, right = min(area.x, span.x - 2 * line), max(area.right, span.right + 2 * line)
+        reach = Rect(x, area.y, right - x, area.h).intersect(state['outer'])
+        if reach == state['bounds']:
+            return False
+        state['reach'], state['reach_at'] = reach, now
+        return True
+
+    async def _whole_rows(self, state, bounds, core, blocks, now):
+        """Leave out lines that this tile's edge cuts, and widen it for its own.
+
+        A subtitle may be wider than a tile with its margins. Every tile it
+        crosses sees a piece of it; the one with the middle of the line shows it.
+        """
+        from .scene import first_line_height, text_related
+        from .text import normalize
+        outer, kept = state['outer'], []
+        known = state['cut_rows'] = [row for row in state.get('cut_rows', []) if now < row[3]]
+        for block in blocks:
+            r, line = block.rect, first_line_height(block)
+            edge = 5 * line  # A reader may leave out the word that is cut.
+            if not (r.x <= edge and bounds.x > outer.x or bounds.w - r.right <= edge and bounds.right < outer.right):
+                kept.append(block)
+                continue
+            key, span = normalize(block.text), None
+            here = Rect(bounds.x + r.x, bounds.y + r.y, r.w, r.h)
+            row = next((row for row in known if abs(row[1].y - here.y) <= line and text_related(row[0], key)
+                        and (row[2] != 'whole' or max(abs(row[1].x - here.x), abs(row[1].right - here.right)) <= line)), None)
+            if row is None:
+                area = Rect(outer.x, bounds.y + r.y - line, outer.w, r.h + 2 * line).intersect(outer)
+                try:
+                    async with self.ocr_lock:
+                        frame, _ = self._masked(self.capture.capture(area).copy(), area)
+                        moving = self.fast_watch and now - state.get('scenery_at', float('-inf')) < 2
+                        found = await (self._get_ocr().read(frame, moving=True, scale=1.0) if moving
+                                       else self._get_ocr().read(frame, audit=False))
+                except (OSError, RuntimeError):
+                    found = []
+                spans = [Rect(area.x + b.rect.x, area.y + b.rect.y, b.rect.w, b.rect.h) for b in found]
+                spans = [b for b in spans if b.intersect(here).w >= .9 * r.w and b.intersect(here).h >= .5 * min(r.h, b.h)]
+                span = max(spans, key=lambda b: b.w, default=None)
+                if span is None or span.w <= r.w + max(8, line):
+                    verdict = 'whole'  # It merely ends beside the edge, or cannot be read better.
+                elif core.x <= span.x + span.w // 2 < core.right:
+                    verdict = 'own'
+                else:
+                    verdict = 'other'
+                    for owner in self.zone_states.values():  # It need not find out by itself.
+                        area = owner.get('core')
+                        if (owner is not state and area and owner.get('outer') == outer and area.x <= span.x + span.w // 2 < area.right
+                                and area.y <= here.y + here.h // 2 < area.bottom):
+                            Engine._widen(owner, span, line, now)
+                row = (key, here, verdict, now + (20 if verdict == 'whole' else 3))
+                known.append(row)
+            if row[2] == 'whole':
+                kept.append(block)
+            elif span is not None and row[2] == 'own':
+                state['widened'] = Engine._widen(state, span, line, now)
+                known.remove(row)
+        return kept
+
     async def _read_scene(self, state, bounds, core, np, now, hwnd=None):
         """OCR the accumulated changed strips of one unit and reconcile."""
         from .text import normalize
@@ -1121,6 +1234,8 @@ class Engine(QObject):
             if not any(r.intersect(a).w * r.intersect(a).h >= r.w * r.h * .5 for a in areas)] + seen_lines
         blocks = scene.rejoined(blocks)
         blocks = reconcile_zone_blocks(self, state, bounds, blocks)
+        if core is not None and state.get('outer'):
+            blocks = await Engine._whole_rows(self, state, bounds, core, blocks, now)
         blocks = scene.split_by_history(blocks)
         blocks = keep_unchanged_watch_lines(scene, blocks, image, np, state.get('verified_rows'))
         added, updated, moved_ids, removed, replaced = scene.reconcile(
@@ -1497,9 +1612,14 @@ class Engine(QObject):
                 return None
         return Rect(rect.x, rect.y + y - top, rect.w, rect.h)
 
-    async def _scan_zone(self, index, bounds, hwnd, title, np, started, preview=None, core=None, multiple=None):
-        return await self._scan_ocr_zone(index, bounds, hwnd, title, np, started,
-            preview=preview, core=core, multiple=multiple)
+    async def _scan_zone(self, index, bounds, hwnd, title, np, started, preview=None, core=None, multiple=None, outer=None):
+        await self._scan_ocr_zone(index, bounds, hwnd, title, np, started,
+            preview=preview, core=core, multiple=multiple, outer=outer)
+        state = self.zone_states.get(index, {})
+        if state.pop('widened', False):
+            # A line reaches beyond this tile: read it whole at once.
+            await self._scan_ocr_zone(index, state['reach'], hwnd, title, np, started,
+                preview=preview, core=core, multiple=multiple, outer=outer)
 
     def translate_region(self, rect, title="", source_window=None):
         self._submit(self._manual_start(rect, title, source_window))

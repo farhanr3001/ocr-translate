@@ -243,11 +243,18 @@ def pictures_apart(glyphs):
     return apart
 
 
+SHORT_WORDS = frozenset('orc brb afk wtf omg btw idk tbh faq thx pls plz pts fps nvm lvl dmg atk exp dps npc pvp pve km kg cm ms kph usd eur np ez ty'.split())
+
+
 def scrap(words):
-    """A lone letter, one letter repeated ("ooo _": a row of round things) or a
-    sliver of a word: nothing anyone could read there."""
-    letters = {c for text, _ in words for c in text.casefold() if c.isalnum()}
-    return max(r.h for _, r in words) < 7 or len(letters) == 1 and min(letters).isalpha()
+    """A lone letter, one letter repeated ("ooo _": a row of round things), a
+    few small letters that are no word ("oor") or a sliver of one: nothing
+    anyone could read there."""
+    from .text import plausible_word
+    line = ' '.join(text for text, _ in words)
+    letters = {c for c in line.casefold() if c.isalnum()}
+    return (max(r.h for _, r in words) < 7 or len(letters) == 1 and min(letters).isalpha()
+            or bool(re.fullmatch('[a-z]{2,3}', line)) and line not in SHORT_WORDS and not plausible_word(line))
 
 
 def without_marker(words):
