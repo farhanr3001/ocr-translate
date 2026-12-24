@@ -7,7 +7,7 @@ import time
 from concurrent.futures import CancelledError
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
-from PySide6.QtCore import Qt, QTimer, QLockFile, QObject, Signal, Slot
+from PySide6.QtCore import Qt, QTimer, QLockFile, QObject, QRect, Signal, Slot
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QInputDialog, QMessageBox, QTextEdit, QProgressDialog
 from .config import SettingsService, protect_secret
 from .storage import TranslationStore
@@ -1048,8 +1048,11 @@ def run(directory=None, minimized=False, smoke=False):
                     overlay = app.overlays.windows.get('manual')
                     visible = bool(overlay and overlay.isVisible() and not overlay.closing)
                     arabic = any('\u0600' <= char <= '\u06ff' for char in result.arabic)
-                    finish(visible and arabic, recognized=result.source, arabic=result.arabic,
-                           overlay_visible=visible)
+                    # Replace must lie over the words on every Windows build.
+                    words, box = physical_to_logical(result.rect)[1], overlay.geometry() if overlay else None
+                    covers = bool(box) and box.adjusted(-3, -3, 3, 3).contains(QRect(words.x, words.y, words.w, words.h))
+                    finish(visible and arabic and covers, recognized=result.source, arabic=result.arabic,
+                           overlay_visible=visible, covers_text=covers, windows=sys.getwindowsversion().build)
                 QTimer.singleShot(100, verify)
             app.engine.translated.connect(translated)
             app.engine.manual_failed.connect(lambda code, *_: finish(False, error=code))

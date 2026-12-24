@@ -39,11 +39,17 @@ EVIDENCE_PLACEHOLDER
 
 **Readings over moving scenery** (`readings.py`, `scene.py`). A segment keeps every reading of its words and shows the best supported one (`Votes`); a changed number must be read twice. `ink_of`/`remains` compare only the strokes, so moving scenery neither removes an overlay nor restarts its settling delay. Two agreeing reads skip the rest of the delay (`Segment.agreed`). A box that differs by a few pixels from look to look does not move words that stand still (`TextScene._unmoved`), and an anchor that OCR moves takes its pixel sample from the same place; otherwise the two trackers drag the overlay back and forth.
 
+**Labels that slide with the scenery.** A name hanging over an object moves while the camera turns. `Segment.drifted` searches the letter strokes (`readings.find_ink`) within 64 px of the last place and `Engine._drift` takes the overlay along, about 3 ms per search. It runs only while the zone's scenery moved within the last two seconds: scrolling pages belong to `VisualAnchors`. A stroke match alone also fits other words, so `_other_strokes` rejects a place with extra strokes in it. The search runs once more right before a result is shown, because the words may have moved during translation. A label that slid far still keeps its identity in `scene._score` when it was followed before.
+
 **Screen change reports** (`screen_changes.py`). DXGI desktop duplication, called through ctypes, only says when and where the screen changed. It is used to skip looks at a still screen and to look at once when something changes. Any failure falls back silently to the clock. No pixels are taken from it.
 
 **Direction.** `settings.source_language` is `en` or `ar`; the target is the other one. Settings, Translation has the From/Into choice, applied by rebuilding the reader and provider. English over Arabic uses mirrored placement (`side` in `OverlayManager.show`) and the `cpu-ar-en` model.
 
 **Translation quality.** The models know single sentences and sometimes left out the second of two, so `offline.translate` sends each sentence separately (`languages.sentences`). Bare interface words have a fixed meaning in `ARABIC_LABELS` and `LABELS`; keep words whose meaning depends on the app out of those tables. "Hold E to ..." is rephrased before translation. The local cache namespace carries `/sentences` so results from before this change are not reused.
+
+**Prompts and stock phrases** (`phrases.py`). The models learned from prose: "Hold to go prone" became "liable to go" and "Quit to desktop" became giving up a habit. `known_phrase` answers whole button prompts (`ACTIONS`) and settled phrases (`PHRASES`) before the model is asked. A sentence that merely contains such words is left to the model. Add only phrases whose meaning does not depend on the program.
+
+**Pictures read as letters.** `bundled_reader.without_marker` drops a checkbox read as the "O" of "O PROCEED TO SECOND TARGET"; `scrap` drops a lone letter or a sliver of a word from the moving-scenery reader.
 
 **See-through background.** The default `background_opacity` is 95 (was 78) and corners never cut into the covered text (`_covering_radius`). Settings schema 10 raises only an untouched 78.
 
@@ -341,6 +347,7 @@ UI / tray / global shortcut
 | `scene.py`, `readings.py` | Text segments of one Watch unit, competing readings, stroke comparison |
 | `screen_changes.py` | Windows' own reports of when and where the screen changed |
 | `languages.py` | Direction, fixed interface words, sentence splitting |
+| `phrases.py` | Settled Arabic for button prompts and stock phrases |
 | `layout.py`, `text.py`, `formatting.py` | Containers/cells/paragraphs, normalization/filtering, formatting and values |
 | `translation.py`, `offline.py` | Provider abstraction, optional remote providers, de-duplication/cache service, active local model and batching |
 | `storage.py` | SQLite cache/history, memory cache, seed packs, limits and pruning |
@@ -443,6 +450,7 @@ Under a restricted execution token, native capture tests may fail with `Screen c
 | `test_startup.py`, `test_windows_integration.py`, `test_preview_capture.py`, `test_appearance.py` | Native capture, startup, monitor/preview geometry and styling |
 | `test_capture_exclusion_order.py`, `test_steady_placement.py` | Replace works on older Windows builds, boxes exactly on the words, no drifting, no words showing through |
 | `test_bundled_reader.py`, `test_moving_scenery_readings.py`, `test_screen_changes.py` | Reading over moving scenery, competing readings, change reports |
+| `test_sliding_labels.py`, `test_steady_placement.py` | Labels that move with the scenery, steady boxes that cover the original |
 | `test_arabic_to_english.py`, `test_short_labels_and_sentences.py` | Both directions, interface words, complete sentences |
 
 Tests are not all end-to-end: read fixtures/mocks before stating what they prove. First add a meaningful regression for a demonstrated bug, then fix it. Avoid tests that only mirror implementation constants or delete assertions to obtain a green run.

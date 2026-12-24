@@ -155,7 +155,9 @@ def test_replace_fits_a_previous_overlay_when_the_next_line_arrives(monkeypatch,
         assert manager.windows['watch-1'] is original
         assert original.geometry().contains(first.x, first.y)
         assert original.geometry().contains(first.right - 1, first.bottom - 1)
-        assert longer.y() == second.y
+        assert second.y - 2 <= longer.y() <= second.y
+        assert longer.geometry().contains(second.x, second.y)
+        assert longer.geometry().contains(second.right - 1, second.bottom - 1)
         assert original.geometry().bottom() < longer.y()
     finally:
         manager.clear(immediate=True)

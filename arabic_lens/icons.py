@@ -113,6 +113,7 @@ class _Type:
     top: int
     base: int
     contrast: float
+    tinted: bool = False  # Whether the letters themselves are in a strong colour.
 
     @property
     def cap(self):
@@ -130,6 +131,10 @@ def _apart(region, rows):
     return np.abs(region - ground).max(axis=2), uneven
 
 
+def _chroma(pixels):
+    return float(np.median(np.ptp(pixels, axis=1))) if len(pixels) else 0.0
+
+
 def _cut(image, x0, y0, x1, y1):
     height, width = image.shape[:2]
     x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(width, int(x1)), min(height, int(y1))
@@ -138,7 +143,7 @@ def _cut(image, x0, y0, x1, y1):
 
 def _measure(image, words):
     """Capital height, baseline and contrast of the row's ordinary words."""
-    tops, bases, contrasts = [], [], []
+    tops, bases, contrasts, tints = [], [], [], []
     for word in words[:6]:
         r = word.rect
         spare = max(3, round(r.h * .3))
@@ -155,6 +160,7 @@ def _measure(image, words):
         if not rows:
             continue
         contrasts.append(contrast)
+        tints.append(_chroma(region[apart > contrast * .7]))
         if is_arabic(word.text):
             # Arabic has no capitals: most of the word's own height stands for one.
             tops.append(y0 + min(a for a, _ in rows)); bases.append(y0 + max(b for _, b in rows))
@@ -166,7 +172,8 @@ def _measure(image, words):
     if not tops or not bases:
         return None
     # A word whose ascender was missed reports a top too low, never one too high.
-    kind = _Type(int(sorted(tops)[len(tops) // 4]), round(float(np.median(bases))), float(np.median(contrasts)))
+    kind = _Type(int(sorted(tops)[len(tops) // 4]), round(float(np.median(bases))), float(np.median(contrasts)),
+                 float(np.median(tints)) > 45)
     return kind if kind.cap >= 7 else None
 
 
@@ -223,7 +230,7 @@ def _blobs(image, kind, left, right, most_uneven=1.0):
         inked = region[y:y + h, x:x + w][own]
         blobs.append(_Blob(Rect(x0 + x, y0 + y, w, h), max(p[2] * p[3] for p in group) / (w * h), own,
                            apart[y:y + h, x:x + w], limit,
-                           uneven < kind.contrast * .1 and float(np.median(np.ptp(inked, axis=1))) > 70))
+                           not kind.tinted and uneven < kind.contrast * .1 and _chroma(inked) > 70))
 
     def continues(blob, gap):
         return gap <= max(2, cap * .18) and blob.rect.h < cap * 1.18
@@ -276,14 +283,18 @@ def _pictorial(blob, kind, read=()):
     if abs(r.y + r.h / 2 - (kind.top + kind.base) / 2) > cap * .3 or fill < .1:
         return False
     solid = blob.whole >= .85 and (fill >= .62 and r.w >= cap * .8 or disc and r.w >= cap * .65)
-    framed = blob.whole >= .85 and _framed(blob.mask)
+    framed = blob.whole >= .85 and fill <= .7 and _framed(blob.mask)  # (A heavy "0" is fuller.)
     letters = [text for text in read if not PICTURE.fullmatch(text)]
     if letters:
         # A ring or a box around something is read as "O" or as a bracket.
         if framed and all(re.search(r'[OoCcDQ0()\[\]{}|]', text) for text in letters):
             return True
         height = cap * max(map(_reading_height, letters))
-        return disc or solid and r.h > height * 1.1 + 1 or blob.whole >= .85 and r.h > height * 1.18 + 1
+        if r.h < cap * .92:
+            return False  # Low like the word "a", which heavy type fills as well.
+        # Heavy type at a small size is as solid as a button: only a drawing
+        # that stands taller than the letter it was taken for is one.
+        return (solid or disc) and r.h > height * 1.1 + 1 or blob.whole >= .85 and r.h > height * 1.18 + 1
     if r.h <= cap * 1.15:
         # Anything else may be a short word that nobody read.
         return framed or disc or solid and r.w <= cap * 1.3
@@ -373,6 +384,8 @@ def _after(image, kind, words, last, moving):
         for blob in blobs:
             if blob.rect.x - edge > cap * .9:
                 break
+            if blob.rect.x - edge < cap * .22 and blob.rect.w > cap * 1.8:
+                return None  # Grows out of the word: a selection or a highlight.
             near.append(blob)
             edge = blob.rect.right
         if (near and all(_pictorial(blob, kind, _within(blob, misread)) for blob in near)
@@ -588,3 +601,41 @@ def same_picture(a, b):
 
 def same_icons(old, new):
     return len(old) == len(new) and all(a.place == b.place and same_picture(a, b) for a, b in zip(old, new))
+
+
+def still_there(icon, pixels):
+    """Whether these pixels, cut from the icon's old place, still show it."""
+    old = icon.picture
+    if pixels is None or pixels.shape[:2] != old.shape[:2]:
+        return False
+    inside = old[:, :, 3] > 200
+    if pixels.ndim == 2:
+        before, now = cv2.cvtColor(old[:, :, :3], cv2.COLOR_BGR2GRAY)[..., None], pixels[..., None]
+    else:
+        before, now = old[:, :, :3], pixels[:, :, :3]
+    change = np.abs(before[inside].astype(np.int16) - now[inside]).max(axis=1)
+    return bool(change.size) and float((change > 40).mean()) < .12
+
+
+def lacks_only_icons(marked, text):
+    """Whether `text` is the marked text with its pictures missed or misread:
+    "Press @ to run" is "Press (icon) to run" as a worse look at the screen."""
+    def words(value):
+        return re.sub(' {2,}', ' ', GLUED.sub(r'\1 \2 \3', value)).split()
+
+    def same(a, b):
+        return re.sub(r'\W', '', a).casefold() == re.sub(r'\W', '', b).casefold()
+    seen, index = words(text), 0
+    wanted = words(marked)
+    for place, word in enumerate(wanted):
+        if not MARK.search(word):
+            if index >= len(seen) or not same(word, seen[index]):
+                return False
+            index += 1
+            continue
+        following = next((w for w in wanted[place + 1:] if not MARK.search(w)), None)
+        for _ in range(2):
+            if (index < len(seen) and not (following and same(following, seen[index]))
+                    and _suspicious(_Word(seen[index], Rect(0, 0, 0, 0), 0))):
+                index += 1
+    return index == len(seen)

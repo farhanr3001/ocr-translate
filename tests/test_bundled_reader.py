@@ -41,6 +41,8 @@ def test_captions_over_busy_scenery_are_read_with_word_positions():
 def test_pieces_of_a_line_join_but_columns_and_rows_do_not():
     pieces = [Rect(228, 20, 160, 30), Rect(32, 22, 66, 27), Rect(104, 28, 40, 20), Rect(150, 21, 74, 29)]
     assert bundled_reader._whole_rows(pieces) == [Rect(32, 20, 356, 30)]
+    wide_space = [Rect(53, 707, 347, 27), Rect(412, 707, 30, 21)]  # "to Tag  him"
+    assert bundled_reader._whole_rows(wide_space) == [Rect(53, 707, 389, 27)]
     apart = [Rect(30, 20, 100, 30), Rect(170, 20, 100, 30), Rect(30, 52, 100, 30), Rect(132, 12, 60, 70)]
     assert sorted(bundled_reader._whole_rows(apart), key=str) == sorted(apart, key=str)
 
@@ -173,3 +175,17 @@ def test_lost_spaces_and_double_l_are_repaired(seen, meant):
 ])
 def test_real_words_names_and_compounds_stay_whole(text):
     assert repair_reading(text) == text
+
+
+def test_a_checkbox_before_a_label_is_not_a_letter():
+    row = lambda *texts: [(text, Rect(100 + 60 * i, 20, 50, 16)) for i, text in enumerate(texts)]
+    kept = bundled_reader.without_marker(row('O', 'PROCEED', 'TO', 'SECOND', 'TARGET'))
+    assert [text for text, _ in kept] == ['PROCEED', 'TO', 'SECOND', 'TARGET'] and 155 <= kept[0][1].x <= 160
+    for words in (row('O', 'Captain'), row('I', 'WANT', 'TO', 'LEAVE'), row('D', 'pad', 'moves', 'you'), row('C', 'MAJOR'), row('O')):
+        assert bundled_reader.without_marker(words) == words
+
+
+def test_scraps_of_text_are_not_lines():
+    assert bundled_reader.scrap([('i', Rect(0, 0, 15, 40))]) and bundled_reader.scrap([('Mar', Rect(0, 0, 17, 6))])
+    for word in ('5', 'OK', 'Map'):
+        assert not bundled_reader.scrap([(word, Rect(0, 0, 30, 14))])

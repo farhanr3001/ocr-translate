@@ -140,12 +140,13 @@ def _whole_rows(pieces):
         for index, row in enumerate(rows):
             low, high = sorted((row.h, piece.h))
             shared = min(row.bottom, piece.bottom) - max(row.y, piece.y)
-            # Column gaps and separate labels are far wider than a word space.
+            # Column gaps and separate labels are far wider than a word space,
+            # even where a game leaves a wider one around a coloured word.
             # A word without tall letters ("me") is less than half as high, but
             # centred on its row, unlike a small label beside a large number.
             centred = abs(row.y + row.bottom - piece.y - piece.bottom) < .5 * low
             level = shared > .6 * low and high < 1.9 * low or centred and high < 2.6 * low
-            if level and -low < piece.x - row.right < .4 * high:
+            if level and -low < piece.x - row.right < .6 * high:
                 top, bottom = min(row.y, piece.y), max(row.bottom, piece.bottom)
                 rows[index] = Rect(row.x, top, max(row.right, piece.right) - row.x, bottom - top)
                 break
@@ -238,6 +239,24 @@ def pictures_apart(glyphs):
     return apart
 
 
+def scrap(words):
+    """A lone letter or a sliver of a word: nothing anyone could read there."""
+    letters = [c for text, _ in words for c in text if c.isalnum()]
+    return max(r.h for _, r in words) < 7 or len(letters) == 1 and letters[0].isalpha()
+
+
+def without_marker(words):
+    """Drop a checkbox or bullet picture read as the first letter of a label
+    in capitals: "O PROCEED TO SECOND TARGET" would become "or proceed"."""
+    rest = [text for text, _ in words[1:]]
+    if (len(rest) >= 2 and words[0][0] in {'O', '0', 'D', 'C', 'Q', '[', ']', '[]', '|', '□', '■'}
+            and all(text.upper() == text for text in rest) and sum(map(str.isalpha, ''.join(rest))) >= 8):
+        text, r = words[1]
+        edge = round(.2 * r.h)  # The network marks the middle of a letter.
+        return [(text, Rect(r.x - edge, r.y, r.w + edge, r.h))] + words[2:]
+    return words
+
+
 class LatinReader:
     """English lines as words with rectangles, like the Windows OCR result."""
 
@@ -277,7 +296,7 @@ class LatinReader:
         if words and abs(words[-1][1].right - body.right) <= near:
             text, r = words[-1]
             words[-1] = text, Rect(r.x, r.y, max(2, body.right - r.x), r.h)
-        return words, certainty
+        return without_marker(words), certainty
 
     def lines(self, image, scale=.67):
         """Every text line of an image as SimpleNamespace(words=[text, bounding_rect])."""
@@ -285,7 +304,7 @@ class LatinReader:
         self.work = (image.shape[0] * image.shape[1] * scale * scale / 1e6, sum(48 * r.w / r.h for r in found))
         lines = []
         for words, certainty in self.pool.map(lambda rect: self.read_line(image, rect), found):
-            if words and certainty >= .8:
+            if words and certainty >= .8 and not scrap(words):
                 lines.append(SimpleNamespace(certainty=certainty, words=[
                     SimpleNamespace(text=text, bounding_rect=SimpleNamespace(x=r.x, y=r.y, width=r.w, height=r.h))
                     for text, r in words]))

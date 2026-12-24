@@ -126,6 +126,7 @@ class ArabicSurface(QWidget):
         super().__init__()
         self.rtl = rtl  # False for English shown over Arabic.
         self.icons = InlineIcons(icons, appearance.background_color) if icons else None
+        text = text if icons else plain(text)
         self.overhang = 0  # How far covered icons reach beyond the covered words.
         self.appearance, self.text = appearance, text
         if floating:
@@ -227,6 +228,12 @@ class ArabicSurface(QWidget):
         """Left and right of the covered words, whatever the rows need above."""
         return 2 if self.single_source_row else self.fit_margin
 
+    @property
+    def side_padding(self):
+        """Left and right of the drawn text. A paragraph's rows end where the
+        covered rows end, so its box needs the side margin on top."""
+        return self.side_margin if self.paragraph else self.appearance.padding
+
     def _covering_radius(self):
         """Corners round enough to look soft, never so round that the corner of
         the first or last covered letter shows outside them."""
@@ -252,10 +259,10 @@ class ArabicSurface(QWidget):
             self.document.setTextWidth(width)
             if self.document.size().height() + padding * 2 <= box:
                 break
-        self.setFixedSize(round(self.document.textWidth()) + padding * 2,
+        self.single_line = self.paragraph = True  # Shrinks only to keep off the text below.
+        self.setFixedSize(round(self.document.textWidth()) + self.side_padding * 2,
                           max(box, round(self.document.size().height()) + padding * 2))
         self.source_box_height = box
-        self.single_line = self.paragraph = True  # Shrinks only to keep off the text below.
 
     def _fit_single_line(self, source, max_extra, line_font):
         from dataclasses import replace
@@ -333,8 +340,8 @@ class ArabicSurface(QWidget):
             option = self.document.defaultTextOption()
             option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
             self.document.setDefaultTextOption(option)
-            self._keep_words_whole(max_width - padding * 2)
-            self.document.setTextWidth(max_width - padding * 2)
+            self._keep_words_whole(max_width - self.side_padding * 2)
+            self.document.setTextWidth(max_width - self.side_padding * 2)
             self.setFixedSize(max_width, max(getattr(self, 'source_box_height', 0),
                                              round(self.document.size().height()) + padding * 2))
             if self.single_source_row:
@@ -391,7 +398,7 @@ class ArabicSurface(QWidget):
         self.document.setDefaultTextOption(option)
         widest = max(self.width(), max_width)
         for width in (self.width(), (self.width() + widest) // 2, widest):
-            self.document.setTextWidth(width - padding * 2)
+            self.document.setTextWidth(width - self.side_padding * 2)
             if self.document.size().height() + padding * 2 <= max_height:
                 break
         while (self.document.size().height() + padding * 2 > max_height and font.pixelSize() > minimum):
@@ -428,7 +435,7 @@ class ArabicSurface(QWidget):
             p.translate(self.side_margin, (self.height() - document.height() * sy) / 2)
             p.scale(sx, sy)
         else:
-            p.translate(a.padding, max(a.padding, (self.height() - self.document.size().height()) / 2) if self.fitted else a.padding)
+            p.translate(self.side_padding if self.fitted else a.padding, max(a.padding, (self.height() - self.document.size().height()) / 2) if self.fitted else a.padding)
         ctx = QAbstractTextDocumentLayout.PaintContext()
         def draw(color, dx=0, dy=0):
             ctx.palette.setColor(QPalette.Text, QColor(color))

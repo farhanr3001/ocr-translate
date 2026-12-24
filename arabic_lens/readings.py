@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from .languages import is_arabic
+from .models import Rect
 
 
 def _strokes(gray, kernel, dark):
@@ -87,6 +88,50 @@ def refine_ink(ink, current):
 def ink_remains(ink, current, line_height=0):
     overall, worst = ink_left(ink, current, line_height)
     return overall >= .85 and worst >= .5
+
+
+def find_ink(ink, gray, rect, reach):
+    """Where these letter strokes are now, at most `reach` pixels away, or None.
+
+    A label fixed to something in a game slides over the screen with the
+    camera. Its letters keep their shape, so no reading is needed to follow it.
+    """
+    if not ink or gray is None or ink[0][0].shape != (rect.h, rect.w):
+        return None
+    x0, y0 = max(0, rect.x - reach), max(0, rect.y - reach)
+    window = gray[y0:rect.bottom + reach, x0:rect.right + reach]
+    if window.shape[0] < rect.h or window.shape[1] < rect.w:
+        return None
+    match = 0
+    for mask, dark, limit, size in ink:
+        found = (_strokes(window, np.ones((size, size), np.uint8), dark) >= limit * .6).astype(np.uint8)
+        near, wanted = cv2.dilate(found, np.ones((3, 3), np.uint8)), mask.astype(np.float32)
+        # The widened strokes forgive blur, the exact ones find the middle.
+        score = sum(cv2.matchTemplate(part.astype(np.float32), wanted, cv2.TM_CCORR) for part in (near, found))
+        # Strokes beside the cut edge look different inside a larger picture,
+        # so this only proposes a place; the check below compares like with like.
+        match = match + score / wanted.sum()
+    _, _, _, (x, y) = cv2.minMaxLoc(match)
+    place = Rect(x0 + x, y0 + y, rect.w, rect.h)
+    overall, worst = ink_left(ink, gray[place.y:place.bottom, place.x:place.right])
+    if overall < .88 or worst < .5 or _other_strokes(ink, gray, place) > .12:
+        return None
+    return place
+
+
+def _other_strokes(ink, gray, place):
+    """Strokes in and beside `place` that these words do not explain, as a
+    share of their own: "him" also fits somewhere inside "Talk to Hannah"."""
+    beside = round(place.h * .7)
+    x0, x1 = max(0, place.x - beside), min(gray.shape[1], place.right + beside)
+    area, most = gray[place.y:place.bottom, x0:x1], 0.0
+    for mask, dark, limit, size in ink:
+        known = np.zeros(area.shape, np.uint8)
+        known[:, place.x - x0:place.x - x0 + place.w] = mask
+        seen = _strokes(area, np.ones((size, size), np.uint8), dark) >= limit
+        other = seen & (cv2.dilate(known, np.ones((5, 5), np.uint8)) == 0)
+        most = max(most, np.count_nonzero(other) / np.count_nonzero(mask))
+    return most
 
 
 def stroke_match(reference, current, line_height=0):

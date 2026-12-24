@@ -15,9 +15,9 @@ import cv2
 import numpy as np
 
 from .anchors import VisualAnchors
-from .icons import joined, same_icons, shifted
+from .icons import joined, lacks_only_icons, mark, same_icons, shifted, still_there
 from .models import Rect, TextBlock
-from .readings import (Votes, background_moves, believable, ink_of, ink_remains, numbers, quality, refine_ink,
+from .readings import (Votes, background_moves, believable, find_ink, ink_of, ink_remains, numbers, quality, refine_ink,
                        same_line_reread, words_remain, worse_reread)
 from .languages import is_arabic
 from .text import normalize, plausible_word
@@ -106,7 +106,7 @@ class Segment:
     shown_source: str = ''
     shown_arabic: str = ''
     shown_icons: tuple = ()
-    icons_at: Rect | None = None  # Its own place when its icons were cut out.
+    icon_spots: tuple = ()  # Where its icons are, counted from its own corner.
     icon_misses: int = 0  # Consecutive reads without the icon seen before.
     votes: Votes | None = None  # Readings since the scenery behind it began moving.
     misses: int = 0  # Consecutive reads that did not find these words.
@@ -114,6 +114,7 @@ class Segment:
     heard: dict = field(default_factory=dict)  # wording -> (first read, last read, times)
     grown: float = float('-inf')  # When the wording last got longer (typing).
     ink: tuple | None = None  # (rect, strokes common to every read of these words)
+    followed: float = float('-inf')  # When its words were last seen sliding over the screen.
     pending_key: str = ''
     seen_below: bool = False  # A read showed the area beneath its last line.
     task: object = None
@@ -130,15 +131,37 @@ class Segment:
         """Whether the overlay has these words, and these icons between them."""
         return self.key == self.shown_key and self.block.icons == self.shown_icons
 
-    def icons_remain(self, image, still=False):
+    def icons_remain(self, image, still=False, corner=None):
         """Whether its icons are still drawn where they were cut out."""
-        at = self.icons_at or self.rect
-        for icon in shifted(self.block.icons, self.rect.x - at.x, self.rect.y - at.y):
-            before, now = _gray(icon.picture[:, :, :3]), _gray(crop(image, icon.rect))
-            if now is None or before.shape != now.shape or not (
-                    VisualAnchors.identical(now, before) or not still and words_remain(before, now, icon.rect.h)):
+        corner = corner or self.rect
+        for icon, (dx, dy) in zip(self.block.icons, self.icon_spots):
+            now = crop(image, Rect(corner.x + dx, corner.y + dy, icon.rect.w, icon.rect.h))
+            before = icon.picture[:, :, :3]
+            if now is None or now.shape[:2] != before.shape[:2]:
                 return False
-        return True
+            if still and VisualAnchors.identical(_gray(now), _gray(before)) and still_there(icon, now):
+                continue  # (The second look also sees a change of colour alone.)
+            if still or not still_there(icon, now) and not words_remain(_gray(before), _gray(now), icon.rect.h):
+                return False
+        return len(self.icon_spots) == len(self.block.icons)
+
+    def place_icons(self, icons, corner):
+        self.icon_spots = tuple((icon.rect.x - corner.x, icon.rect.y - corner.y) for icon in icons)
+
+    def with_known_icons(self, block, image):
+        """The new reading, mended when it took a known icon for a letter.
+
+        Reads differ over moving scenery. An icon that is still drawn there must
+        not turn into "@" because one look at it went wrong.
+        """
+        if (self.block.icons and not block.icons and lacks_only_icons(mark(self.text, self.block.icons), block.text)
+                and (self.icons_remain(image) or self.icons_remain(image, corner=block.rect))):
+            block.text, block.icons = self.text, ()
+        return block
+
+    def finds_icons(self, block):
+        """Whether this reading shows an icon where the known one has a letter."""
+        return bool(block.icons and not self.block.icons and lacks_only_icons(mark(block.text, block.icons), self.text))
 
     def steady_icons(self, block, latest, same_words, image):
         """The icons to go with `block`, the wording chosen after this read.
@@ -149,17 +172,49 @@ class Segment:
         seen = latest.icons if normalize(latest.text) == normalize(block.text) else ()
         old = self.block.icons
         if same_words and old:
-            if seen and same_icons(old, seen) or not seen and (self.icons_remain(image) or not self.icon_misses):
-                self.icon_misses = 0 if seen else self.icon_misses + 1
+            if seen and same_icons(old, seen):
+                self.place_icons(seen, latest.rect)
+                self.icon_misses = 0
                 return old
-        self.icons_at, self.icon_misses = latest.rect, 0
-        return seen if seen or same_words else block.icons
+            if not seen:
+                if self.icons_remain(image):  # The line's own edges may have been read differently.
+                    self.icon_spots = tuple((dx + self.rect.x - latest.rect.x, dy + self.rect.y - latest.rect.y)
+                                            for dx, dy in self.icon_spots)
+                    self.icon_misses = 0
+                    return old
+                self.icon_misses += 1
+                if self.icon_misses < 2 or self.icons_remain(image, corner=latest.rect):
+                    return old
+        icons = seen if seen or same_words else block.icons
+        self.place_icons(icons, latest.rect)
+        self.icon_misses = 0
+        return icons
 
     def remains(self, image):
         """Whether these words are still drawn here, whatever moved behind them."""
         if words_remain(self.pixels, _gray(crop(image, self.rect)), self.line_height):
             return True
         return self.ink is not None and ink_remains(self.ink[1], _gray(crop(image, self.ink[0])), self.line_height)
+
+    def drifted(self, gray, reach=64):
+        """Where these words slid to with moving scenery, or None."""
+        if len(self.key.replace(' ', '')) < 4 or self.rect.h > self.line_height * 2.6:
+            return None  # Too few letters to be sure, or a page of text.
+        place, ink = self.ink or (self.rect, ink_of(self.pixels, self.line_height))
+        found = find_ink(ink, gray, place, reach)
+        if found is None:
+            return None
+        return Rect(self.rect.x + found.x - place.x, self.rect.y + found.y - place.y, self.rect.w, self.rect.h)
+
+    def slide(self, rect, gray, now):
+        """Take the place found by `drifted`, with a fresh sample from there."""
+        if self.ink is not None:
+            place = self.ink[0]
+            self.ink = (Rect(place.x + rect.x - self.rect.x, place.y + rect.y - self.rect.y, place.w, place.h), self.ink[1])
+        self.rect, self.followed = rect, now
+        pixels = crop(gray, rect)
+        if pixels is not None and pixels.shape == (rect.h, rect.w):
+            self.pixels = pixels.copy()
 
     def remember_ink(self, image, same_words):
         """Keep only the strokes present in every look at the same words."""
@@ -248,6 +303,10 @@ class TextScene:
             if (len(key) >= 3 and abs(a.x - b.x) <= max(12, height) and abs(a.h - b.h) <= max(6, height * .6)
                     and (key == segment.key or similarity(segment.key, key) >= .9)):
                 return 1.2 + (.3 if key == segment.key else 0) - min(.9, abs(a.y - b.y) / 3000)
+            # A label that slides with the scenery moves both ways at once.
+            distance = max(abs(a.x - b.x), abs(a.y - b.y))
+            if key == segment.key and len(key) >= 6 and distance <= 160 and segment.followed > float('-inf'):
+                return 1.0 - distance / 400
             return 0.0
         if not related and not (same_start and overlap >= .3):
             return 0.0
@@ -350,6 +409,7 @@ class TextScene:
         added, updated, moved, removed, replaced = [], [], [], [], []
         for segment_id, index in matches.items():
             segment, block = self.segments[segment_id], blocks[index]
+            block = segment.with_known_icons(block, image)
             key = normalize(block.text)
             if segment.rect != block.rect and key == segment.key and self._unmoved(segment, block, image):
                 # The reader's box differs by a few pixels from look to look;
@@ -368,7 +428,12 @@ class TextScene:
             segment.misses = 0
             before, latest = segment.key, block
             segment.hear(key, now)
-            if self._vote(segment, block, key, image):
+            if segment.finds_icons(block):
+                # The same words, now with the picture recognized as one.
+                if key != segment.key:
+                    segment.key, segment.votes = key, None
+                    updated.append(segment_id)
+            elif self._vote(segment, block, key, image):
                 block = segment.votes.block(segment.votes.winner(segment.key))
                 key = normalize(block.text)
                 if key != segment.key:
@@ -424,7 +489,8 @@ class TextScene:
             pixels = _gray(crop(image, block.rect))
             segment = Segment(self._new_id(), block, block.rect, normalize(block.text), now, now,
                 first_line_height(block), pixels.copy() if pixels is not None else None,
-                seen_below=self._seen_below(block, areas), icons_at=block.rect)
+                seen_below=self._seen_below(block, areas))
+            segment.place_icons(block.icons, block.rect)
             segment.hear(segment.key, now)
             segment.remember_ink(image, False)
             self.segments[segment.id] = segment

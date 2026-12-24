@@ -29,6 +29,7 @@ def clean_translation(text):
         if decoded == text:
             break
         text = decoded
+    text = re.sub(r'(?<=\S) +(?=[،؛؟])', '', text)  # The models put a space before an Arabic comma.
     return western_digits(text).strip()
 
 

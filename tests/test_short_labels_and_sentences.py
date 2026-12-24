@@ -54,3 +54,35 @@ def test_real_model_keeps_every_sentence_and_the_speaker():
     first, second = asyncio.run(scenario())
     assert 'الرأس' in first and 'الهدف' in first
     assert first.split(':')[0] == second.split(':')[0] and is_arabic(first.split(':')[0])
+
+
+@pytest.mark.parametrize('text, arabic', [
+    ('Hold to go prone', 'اضغط مطولاً للانبطاح'), ('Hold E to open the door.', 'اضغط مطولاً على E لفتح الباب.'),
+    ('Press and hold [RT] to aim', 'اضغط مطولاً على [RT] للتصويب'), ('PRESS TO OPEN THE TUTORIAL', 'اضغط لفتح الشرح التعليمي'),
+    ('Press C2 to quit Binocular Mode', 'اضغط على C2 للخروج من وضع المنظار'), ('Hold @ to Stabilize Weapon', 'اضغط مطولاً على @ لتثبيت السلاح'),
+    ('Quit to desktop', 'الخروج إلى سطح المكتب'), ('Aim for the head.', 'صوّب نحو الرأس.'), ('Are you sure?', 'هل أنت متأكد؟'),
+    ('TAGGING PRACTICE', 'تدريب على وضع العلامات'), ('Let’s go!', 'هيا بنا!')])
+def test_prompts_and_stock_phrases_have_one_settled_translation(text, arabic):
+    from arabic_lens.phrases import known_phrase
+    assert known_phrase(text) == arabic
+
+
+@pytest.mark.parametrize('text', ['Hold on to me!', 'I want to go prone', 'Press the button to open the gate', 'He told me to get out of here',
+                                  'Press E to befriend the dragon', 'Press charges to win', 'Never mind the noise', ''])
+def test_ordinary_sentences_are_left_to_the_model(text):
+    from arabic_lens.phrases import known_phrase
+    assert known_phrase(text) is None
+
+
+def test_fixed_phrases_are_clean_arabic():
+    import re
+    from arabic_lens.phrases import ACTIONS, PHRASES
+    for english, arabic in {**ACTIONS, **PHRASES}.items():
+        assert english == english.lower() and re.fullmatch("[a-z' ]+", english), english
+        assert re.fullmatch('[\u0621-\u0652 ]+', arabic), english
+    assert all(arabic.startswith('ل') for arabic in ACTIONS.values())
+
+
+def test_no_space_is_left_before_arabic_punctuation():
+    from arabic_lens.text import clean_translation
+    assert clean_translation('الآن ، أطلق النار. هل فهمت ؟') == 'الآن، أطلق النار. هل فهمت؟'

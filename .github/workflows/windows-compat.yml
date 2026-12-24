@@ -7,8 +7,10 @@ on:
     paths:
       - arabic_lens/overlay.py
       - arabic_lens/windows.py
+      - arabic_lens/version.py
       - tests/test_capture_exclusion_order.py
       - tools/overlay_exclusion_probe.py
+      - tools/fullscreen_check.py
       - .github/workflows/windows-compat.yml
 permissions:
   contents: read
@@ -31,3 +33,38 @@ jobs:
         env:
           PYTHONPATH: .
       - run: python -m pytest -q -s --disable-warnings tests/test_capture_exclusion_order.py
+      - name: Full-screen moving picture
+        shell: pwsh
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host $_ }
+          python tools/fullscreen_check.py (Join-Path $env:RUNNER_TEMP 'full')
+  packaged:
+    # The packaged application itself: its reader, translator and overlay on a
+    # real desktop of each Windows build.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          architecture: x64
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python tools/build.py
+      - name: Self-test
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP 'lens'
+          $app = Start-Process dist/ArabicLens/ArabicLens.exe -ArgumentList '--smoke-test','--data-dir',$data -PassThru
+          $ended = $app.WaitForExit(120000)
+          foreach ($name in 'offline-translation','screen-translation','reader') {
+            $file = Join-Path $data "$name.json"
+            $text = if (Test-Path $file) { Get-Content $file -Raw -Encoding utf8 } else { 'missing' }
+            Write-Host "::notice title=${{ matrix.os }} $name::$text"
+          }
+          Get-ChildItem $data -Filter *.log -Recurse | ForEach-Object { Get-Content $_ -Tail 40 }
+          if (-not $ended -or $app.ExitCode -ne 0) { throw "Self-test failed ($($app.ExitCode))" }
