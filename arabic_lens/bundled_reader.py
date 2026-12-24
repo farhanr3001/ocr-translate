@@ -63,13 +63,17 @@ def clean_arabic(text):
 class Network:
     """One ONNX model, run by ONNX Runtime or, where it cannot load, OpenCV."""
 
-    def __init__(self, path, threads=2):
+    def __init__(self, path, threads=2, keep_memory=True):
         self.session = None
         try:
             import onnxruntime
             options = onnxruntime.SessionOptions()
             options.intra_op_num_threads, options.inter_op_num_threads = threads, 1
             options.log_severity_level = 4
+            # By default a plan is kept for every picture size and the largest
+            # memory ever used is never given back: 100 MB for the same speed.
+            options.enable_mem_pattern = False
+            options.enable_cpu_mem_arena = keep_memory
             options.add_session_config_entry('session.intra_op.allow_spinning', '0')
             self.session = onnxruntime.InferenceSession(str(path), options, providers=['CPUExecutionProvider'])
             self.name = self.session.get_inputs()[0].name
@@ -262,7 +266,7 @@ class LatinReader:
 
     def __init__(self, finder=None):
         self.finder = finder or LineFinder()
-        self.network = Network(DATA / 'latin.onnx', threads=1)
+        self.network = Network(DATA / 'latin.onnx', threads=1, keep_memory=False)
         self.characters = _alphabet('latin.txt')
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='Line reader')
         self.work = (0.0, 0)  # Megapixels searched and line pixels read, for timing tools.
@@ -314,7 +318,7 @@ class LatinReader:
 class ArabicReader:
     def __init__(self):
         self.finder = LineFinder()
-        self.arabic, self.latin = Network(DATA / 'arabic.onnx', threads=1), Network(DATA / 'latin.onnx', threads=1)
+        self.arabic, self.latin = Network(DATA / 'arabic.onnx', threads=1, keep_memory=False), Network(DATA / 'latin.onnx', threads=1, keep_memory=False)
         self.arabic_glyphs, self.latin_glyphs = _alphabet('arabic.txt'), _alphabet('latin.txt')
         self.digits = DigitReader(DATA / 'digits.npz')
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='Line reader')
