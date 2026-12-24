@@ -13,10 +13,12 @@ from .text import TextFilterService, belongs_to_region
 from .detection import TextRegionDetector, RegionTracker
 from .app_catalog import AppBlockService
 from .anchors import VisualAnchors
+from .languages import source_of
 from .scene import TextScene
 from .readings import background_moves, believable, numbers, partial_reread, same_line_reread, swap_numbers, text_appeared, words_remain
 
 log = logging.getLogger(__name__)
+SCENERY = .5  # Seconds of large changes after which an area counts as moving pictures.
 
 
 def whole_screen_tiles(bounds, preview_shape):
@@ -106,14 +108,14 @@ def same_words(source, blocks):
     key = normalize(source)
     if not key:
         return False
-    compact = re.sub(r'[^a-z0-9]', '', key)
+    compact = re.sub('[^a-z0-9\u0621-\u064a]', '', key)
     candidates = [normalize(block.text) for block in blocks]
     if len(candidates) > 1:
         candidates.append(normalize(' '.join(block.text for block in blocks)))
     for text in candidates:
         if not text:
             continue
-        letters = re.sub(r'[^a-z0-9]', '', text)
+        letters = re.sub('[^a-z0-9\u0621-\u064a]', '', text)
         if letters == compact or (len(compact) >= 8 and compact in letters):
             return True
         ratio = similarity(key, text)
@@ -184,7 +186,7 @@ def readable_item(text):
     """Real on-screen text worth keeping clear of, not OCR noise from
     scenery (a single stray glyph, dashes, punctuation)."""
     import re
-    return bool(re.search(r'[A-Za-z0-9]{2}', text))
+    return bool(re.search('[A-Za-z0-9\u0621-\u064a]{2}', text))
 
 
 def same_place_text(a_text, a_rect, b_text, b_rect):
@@ -394,25 +396,48 @@ class Engine(QObject):
             if isinstance(result, Exception):
                 log.debug("Startup preparation for %s failed (%s)", component, type(result).__name__)
 
+    def change_languages(self):
+        """Load the reader and model for the newly chosen direction."""
+        return self._submit(self._change_languages())
+
+    async def _change_languages(self):
+        self.anchors.items.clear()
+        await self._prepare()
+        await self.provider.release_unused()
+
     async def _prepare_ocr(self):
         import cv2
         import numpy as np
 
         async with self.ocr_lock:
-            if self.ocr is None:
+            if self.ocr is None or getattr(self, 'ocr_source', None) != source_of(self.settings):
                 sample = np.full((42, 180, 3), 255, dtype=np.uint8)
                 cv2.putText(sample, 'Arabic Lens', (8, 28), cv2.FONT_HERSHEY_SIMPLEX, .65, (0, 0, 0), 1)
-                await self._get_ocr().provider.recognize(sample)
+                provider = self._get_ocr().provider
+                await provider.recognize(sample)
+                if hasattr(provider, 'recognize_moving'):
+                    # Ready before the first game or video, not during it.
+                    await provider.recognize_moving(sample)
 
     def _get_ocr(self):
-        if self.ocr is None:
-            self.ocr = OcrService(WindowsOcrProvider(), TextFilterService(self.settings))
+        language = source_of(self.settings)
+        if self.ocr is None or getattr(self, 'ocr_source', language) != language:
+            if language == 'ar':
+                from .bundled_reader import ArabicOcrProvider
+                provider = ArabicOcrProvider()
+            else:
+                provider = WindowsOcrProvider()
+            self.ocr = OcrService(provider, TextFilterService(self.settings))
+            self.ocr_source = language
         return self.ocr
 
     def translate_ignore_label(self, text):
         self._submit(self._translate_ignore_label(text))
 
     async def _translate_ignore_label(self, text):
+        if source_of(self.settings) == 'ar':
+            self.ignore_translated.emit(text, '')  # The loaded model reads Arabic.
+            return
         try:
             arabic, _ = await self.translator.translate(text)
             self.ignore_translated.emit(text, arabic)
@@ -639,6 +664,12 @@ class Engine(QObject):
             if (not changed and now - state.get('last_visual_change', float('-inf')) < .75
                     and any(segment.line_height <= 12 for segment in scene.segments.values())):
                 changed = np.count_nonzero(np.any(difference > 32, axis=2)) >= 4
+        if changed and not first_frame and not local_change:
+            # Most of the area keeps changing: a game or video, not a page
+            # that scrolled once. Its text goes to the bundled reader.
+            if now - state.get('scenery_at', float('-inf')) > .7:
+                state['scenery_from'] = now
+            state['scenery_at'] = now
         if changed:
             image = self.capture.capture(bounds).copy()
             image, state['protected'] = self._masked(image, bounds)
@@ -941,7 +972,11 @@ class Engine(QObject):
                 continue
             async with self.ocr_lock:
                 ocr = self._get_ocr()
-                recognized = await (ocr.read(crop_image, audit=False) if fast else ocr.read(crop_image))
+                scenery = self.fast_watch and now - state.get('scenery_at', float('-inf')) < 2
+                if scenery and (fast or state['scenery_at'] - state['scenery_from'] >= SCENERY):
+                    recognized = await ocr.read(crop_image, moving=True, scale=.67 if fast else 1.0)
+                else:
+                    recognized = await (ocr.read(crop_image, audit=False) if fast else ocr.read(crop_image))
                 # Every OCR'd item, including values deliberately left
                 # untranslated ("85 / 100"), so overlays never cover them.
                 seen_lines += [Rect(ox + l.rect.x, oy + l.rect.y, l.rect.w, l.rect.h)
@@ -1084,7 +1119,7 @@ class Engine(QObject):
         from .scene import settle_delay
 
         text = segment.text
-        if (subtitle or text.endswith(('.', '?', '!'))) and len(text.split()) >= 4:
+        if (subtitle or text.endswith(('.', '?', '!', '؟'))) and len(text.split()) >= 4:
             return True
         if fresh and believable(text):
             # Typed lines start as a word or two; three words or a finished
@@ -1094,7 +1129,7 @@ class Engine(QObject):
             return True
         # Names and compounds can be valid tooltips even if the dictionary
         # would classify their last word as unfinished typing.
-        return bool(re.fullmatch(r"[A-Za-z]{2,}(?:[ '-][A-Za-z]{2,}){0,4}[.!?]?", text)
+        return bool(re.fullmatch("[A-Za-z\u0621-\u064a]{2,}(?:[ '-][A-Za-z\u0621-\u064a]{2,}){0,4}[.!?؟]?", text)
                     and has_dark_backing(image, segment.rect))
 
     async def _translate_segment(self, state, segment, key, block, bounds, title, generation,
@@ -1118,7 +1153,7 @@ class Engine(QObject):
             if early and not swapped:
                 # A line that ends a sentence is complete. Anything else may
                 # still be being typed: look again a moment after it was read.
-                finished = source.rstrip().endswith(('.', '?', '!', '…')) and believable(source)
+                finished = source.rstrip().endswith(('.', '?', '!', '…', '؟')) and believable(source)
                 pause = .03 if finished else .10 if len(source.split()) >= 3 or block.standalone else .20
                 if segment.agreed(time.monotonic()):
                     pause = 0
@@ -1257,7 +1292,10 @@ class Engine(QObject):
                 frame, masked = self._masked(self.capture.capture(bounds).copy(), bounds)
                 if masked or not area.h:
                     return None
-                blocks = await self._get_ocr().read(crop(frame, area))
+                if time.monotonic() - state.get('scenery_at', float('-inf')) < 2 and self.fast_watch:
+                    blocks = await self._get_ocr().read(crop(frame, area), moving=True, scale=1.0)
+                else:
+                    blocks = await self._get_ocr().read(crop(frame, area))
         except (OSError, RuntimeError):
             return None
         for block in blocks:
@@ -1596,7 +1634,8 @@ class Engine(QObject):
 
     async def _test(self, text=None):
         try:
-            result = (await self.translator.translate(text))[0] if text else await self.provider.translate("You need to find the key before sunset.")
+            result = (await self.translator.translate(text))[0] if text else await self.provider.translate(
+                "عليك العثور على المفتاح قبل غروب الشمس." if source_of(self.settings) == 'ar' else "You need to find the key before sunset.")
             self.tested.emit(True, result)
         except Exception as exc:
             code = exc.code if isinstance(exc, TranslationError) else "translation_failed"

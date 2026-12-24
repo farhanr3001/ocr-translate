@@ -5,14 +5,17 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from .languages import letters_of, other, source_of
 from .translation import TranslationError
 from .text import clean_translation, protected_acronyms, clean_source_text
 
 MODEL_ID = 'hplt-en-ar-int8-v1'
+MODEL_IDS = {'en': MODEL_ID, 'ar': 'hplt-ar-en-int8-v1'}
 
 
 class OfflineTranslationProvider:
-    def __init__(self):
+    def __init__(self, source='en'):
+        self.source = source
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Local Arabic')
         self.model = self.tokenizer = None
         self.pending = []
@@ -30,7 +33,7 @@ class OfflineTranslationProvider:
             os.environ.setdefault('CT2_PACKED_GEMM', '0')
             import ctranslate2
             import sentencepiece
-            root = Path(__file__).parent / 'data/cpu-en-ar'
+            root = Path(__file__).parent / f'data/cpu-{self.source}-{other(self.source)}'
             self.tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(root / 'sentencepiece.model'))
             self.model = ctranslate2.Translator(str(root / 'model'), device='cpu',
                 compute_type='int8', inter_threads=1, intra_threads=2)
@@ -83,7 +86,7 @@ class OfflineTranslationProvider:
                     parts = re.split(r'\b(' + '|'.join(re.escape(t) for t in tokens) + r')\b', original_text)
                     return ' '.join(part if part in tokens or not re.search('[A-Za-z]{2}', part)
                         else self._translate(part.strip(), cancelled) for part in parts if part.strip())
-            if not re.search(r'[\u0600-\u06ff]', arabic):
+            if not letters_of(other(self.source)).search(arabic):
                 raise TranslationError('translation_failed')
             return arabic
         except TranslationError:
@@ -103,7 +106,7 @@ class OfflineTranslationProvider:
                     for _,text in plain], beam_size=2, max_decoding_length=512)
                 for (i,_),result in zip(plain,results):
                     arabic = clean_translation(self.tokenizer.decode(result.hypotheses[0]))
-                    answers[i] = arabic if re.search(r'[\u0600-\u06ff]',arabic) else TranslationError('translation_failed')
+                    answers[i] = arabic if letters_of(other(self.source)).search(arabic) else TranslationError('translation_failed')
             except Exception:
                 # One malformed batch must not discard all the independent texts.
                 pass
@@ -164,20 +167,34 @@ class TranslationProvider:
     def __init__(self, settings):
         from .translation import HttpTranslationProvider
         self.settings = settings
-        self.local = OfflineTranslationProvider()
+        self.locals = {}
         self.remote = HttpTranslationProvider(settings)
+
+    @property
+    def local(self):
+        """The bundled model for the chosen direction; loaded on first use."""
+        source = source_of(self.settings)
+        if source not in self.locals:
+            self.locals[source] = OfflineTranslationProvider(source)
+        return self.locals[source]
 
     async def prepare(self):
         # Use the existing batch worker so a real request arriving during startup
         # shares the same model load. This bypasses the cache and history.
         if self.settings.provider == 'Built-in offline' and self.local.dispatcher is None:
-            await self.local.translate('The window is open.')
+            await self.local.translate('النافذة مفتوحة.' if source_of(self.settings) == 'ar' else 'The window is open.')
 
     async def translate(self, text, keep=()):
         if self.settings.provider == 'Built-in offline':
             return await self.local.translate(text, keep=keep)
         return await self.remote.translate(text)
 
+    async def release_unused(self):
+        """Free the other direction's model after the languages were swapped."""
+        for source in [s for s in self.locals if s != source_of(self.settings)]:
+            await self.locals.pop(source).close()
+
     async def close(self):
-        await self.local.close()
+        for local in self.locals.values():
+            await local.close()
         await self.remote.close()

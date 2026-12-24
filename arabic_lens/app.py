@@ -20,6 +20,7 @@ from .ui import SettingsWindow, ToolboxWindow, lens_icon
 from .overlay import OverlayManager, display_maps, physical_to_logical, DiagnosticOverlay
 from .selection import SelectionManager
 from .hotkeys import HotkeyManager
+from .languages import letters_of, other, source_of
 from .translation import validate_endpoint, TranslationError
 from .app_catalog import open_windows
 from .watch_dialogs import WatchPresetsDialog, WatchTargetDialog, PresetNameDialog
@@ -756,7 +757,7 @@ class Application:
             # translated lines stays uniform instead of being interrupted.
             chat_line = bool(split_speaker(result.source)[0])
             if not result.notice and not chat_line and (result.source.strip() == result.arabic.strip()
-                    or not re.search('[؀-ۿ]', result.arabic)):
+                    or not letters_of(other(source_of(self.settings))).search(result.arabic)):
                 # Nothing was translated (names, emotes, acronyms, links).
                 self.overlays.remove(result.id, immediate=True)
             else:
@@ -857,8 +858,13 @@ class Application:
             if changed & {'history_enabled', 'history_limit', 'cache_enabled'}:
                 self.store.prune()
                 self.window.refresh_history()
+            if 'source_language' in changed:
+                # Overlays in the old direction would be read as source text.
+                self.clear_overlays()
+                self.engine.change_languages()
+                self.window.rebuild(self.window.stack.currentIndex())
             if changed & {'provider', 'endpoint', 'model', 'azure_region', 'api_key', 'blocked_apps',
-                          'active_only', 'filter_ui', 'ignored'} and self.engine.watch:
+                          'active_only', 'filter_ui', 'ignored', 'source_language'} and self.engine.watch:
                 self.engine.set_watch(True)
             if 'show_translation_boxes' in changed and not self.settings.show_translation_boxes:
                 self.progress.clear()

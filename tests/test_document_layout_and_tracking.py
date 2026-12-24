@@ -100,7 +100,7 @@ def test_friendly_settings_toggles_and_draft(tmp_path):
         window.show(); window.navigate(2); qt.processEvents()
         from PySide6.QtWidgets import QLabel
         setup = next(item for item in window.findChildren(QLabel) if item.text() == 'Translation setup')
-        built_in = next(item for item in window.findChildren(QLabel) if item.text() == 'Built-in Arabic translation')
+        built_in = next(item for item in window.findChildren(QLabel) if item.text() == 'Built-in translation')
         translator = next(item for item in window.findChildren(QLabel) if item.text() == 'Translator')
         assert setup.parentWidget() is built_in.parentWidget()
         assert translator.parentWidget() is window.translation_input.parentWidget()

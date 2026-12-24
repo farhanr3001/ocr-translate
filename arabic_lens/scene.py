@@ -18,9 +18,10 @@ from .anchors import VisualAnchors
 from .models import Rect, TextBlock
 from .readings import (Votes, background_moves, believable, ink_of, ink_remains, numbers, quality, refine_ink,
                        same_line_reread, words_remain, worse_reread)
+from .languages import is_arabic
 from .text import normalize, plausible_word
 
-ENDS_PHRASE = re.compile(r'[.!?:;…"”\')\]]$')
+ENDS_PHRASE = re.compile(r'[.!?؟؛:;…"”\')\]]$')
 
 
 def similarity(a, b):
@@ -162,6 +163,12 @@ def settle_delay(text, base=.35):
     fragment or a non-word) waits longer, because it is usually being typed.
     """
     stripped = text.strip()
+    if is_arabic(stripped):
+        # No word list for Arabic: a very short last word may still be growing.
+        words = re.findall('[\u0621-\u064a]+', stripped)
+        if sum(map(len, words)) <= 2:
+            return max(base, .9)
+        return base if ENDS_PHRASE.search(stripped) else max(base, .5)
     letters = re.findall(r'[A-Za-z]', stripped)
     if len(letters) <= 2:
         return max(base, .9)

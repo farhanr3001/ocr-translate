@@ -1,7 +1,10 @@
 """Scrolling a settings page must never change a property accidentally."""
-from PySide6.QtCore import QObject, QEvent
+from PySide6.QtCore import QObject, QEvent, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QWidget, QAbstractSpinBox, QComboBox, QSlider, QScrollArea, QApplication, QPlainTextEdit
+
+
+from .languages import is_arabic
 
 
 class TranslationResult(QPlainTextEdit):
@@ -13,7 +16,11 @@ class TranslationResult(QPlainTextEdit):
 
     def setText(self, text):
         from .formatting import display_values
-        self.setPlainText(display_values(text))
+        rtl = is_arabic(text)
+        option = self.document().defaultTextOption()
+        option.setTextDirection(Qt.RightToLeft if rtl else Qt.LeftToRight)
+        self.document().setDefaultTextOption(option)
+        self.setPlainText(display_values(text) if rtl else text)
 
     def text(self):
         return self.toPlainText()

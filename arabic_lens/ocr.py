@@ -1,11 +1,15 @@
 import asyncio
+import logging
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Protocol
 import cv2
 import numpy as np
 from .models import Rect, TextBlock
 from .text import group_lines
+
+log = logging.getLogger(__name__)
 
 
 class IOcrProvider(Protocol):
@@ -13,16 +17,59 @@ class IOcrProvider(Protocol):
 
 
 class WindowsOcrProvider:
-    """Windows OCR supplies word bounds, but does not expose confidence scores."""
+    """Windows OCR supplies word bounds, but does not expose confidence scores.
+
+    Text over moving scenery goes to the bundled reader instead, which reads it
+    far more completely. It also stands in on a PC without English Windows OCR.
+    """
     def __init__(self):
+        # Qt's C++ runtime must load before the older copy inside winrt, or
+        # ONNX Runtime (the bundled reader) cannot start in this process.
+        import PySide6.QtCore  # noqa: F401
         from winrt.windows.globalization import Language
         from winrt.windows.media.ocr import OcrEngine
         self.engine = OcrEngine.try_create_from_language(Language("en-US"))
-        if self.engine is None:
-            raise RuntimeError("ocr_language")
         self.max_size = OcrEngine.max_image_dimension
+        self.reader = None
+        self.reader_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='Moving text')
+        if self.engine is None:
+            log.warning('English Windows OCR is not installed; using the bundled reader')
+            if not self._load_reader():
+                raise RuntimeError("ocr_language")
+
+    def _load_reader(self):
+        """The bundled reader, or False where its files or runtime are unusable."""
+        if self.reader is None:
+            try:
+                from .bundled_reader import LatinReader
+                self.reader = LatinReader()
+            except Exception:
+                log.exception('The bundled reader could not start; using Windows OCR only')
+                self.reader = False
+        return self.reader
+
+    @staticmethod
+    def still_scale(image):
+        """Small interface text needs enlarging for the bundled reader."""
+        return 1.0 if max(image.shape[:2]) > 1200 else 1.5
+
+    def _read_lines(self, image, scale):
+        return self.reader.lines(image, scale)
+
+    async def recognize_moving(self, image, scale=.67):
+        """Lines over moving scenery, or None when only Windows OCR can read."""
+        loop = asyncio.get_running_loop()
+        if self.reader is None:
+            await loop.run_in_executor(self.reader_worker, self._load_reader)
+        if not self.reader:
+            return None
+        found = await loop.run_in_executor(self.reader_worker, self._read_lines, image, scale)
+        lines, _ = self._blocks(image, found, 1.0)
+        return lines
 
     async def recognize(self, image):
+        if self.engine is None:
+            return await self.recognize_moving(image, self.still_scale(image))
         original_image = image
         from winrt.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat, BitmapAlphaMode
         from winrt.windows.storage.streams import Buffer
@@ -43,80 +90,9 @@ class WindowsOcrProvider:
             except asyncio.CancelledError:
                 operation.cancel()
                 raise
-            lines = []
-            clock_lines = []
-            from .numeric_ocr import UNCLEAR_CLOCK, recover_numeric_tails, reread_clock
+            lines, clock_lines = self._blocks(image, result.lines, scale)
+            from .numeric_ocr import recover_numeric_tails, reread_clock
             from .text import clean_source_text
-            # Positions of values left untranslated in the game ("85 / 100"),
-            # so overlays can keep clear of them.
-            self.last_values = []
-            from .layout import TextContainerDetector
-            panels = TextContainerDetector().detect(image)
-            prose = {'you', 'your', 'i', 'my', 'the', 'a', 'an', 'to', 'before', 'after', 'until', 'then', 'find', 'need', 'have', 'wait', 'collect', 'bring', 'is', 'are'}
-
-            def append_words(words, container=None, standalone=False):
-                if not words:
-                    return
-                boxes = [word.bounding_rect for word in words]
-                x, y = min(b.x for b in boxes), min(b.y for b in boxes)
-                right = max(b.x + b.width for b in boxes)
-                bottom = max(b.y + b.height for b in boxes)
-                converted = Rect(*(round(v / scale) for v in (container.x, container.y, container.w, container.h))) if container else None
-                tokens = [word.text for word in words]
-                block = TextBlock(clean_source_text(' '.join(tokens)),
-                    Rect(round(x / scale), round(y / scale), round((right - x) / scale), round((bottom - y) / scale)),
-                    standalone=standalone, container=converted)
-                lines.append(block)
-                uncertain = [i for i, word in enumerate(tokens) if i and UNCLEAR_CLOCK.fullmatch(word)
-                             and tokens[i - 1].casefold() in ('at', 'before', 'after', 'until', 'from', 'by')]
-                if uncertain:
-                    clock_lines.append((block, tokens, boxes, uncertain))
-
-            for line in result.lines:
-                runs = []
-                previous_box = None
-                is_prose_line = len(line.words) >= 3 and any(w.text.casefold().strip('.,!?') in prose for w in line.words)
-                boxes = [word.bounding_rect for word in line.words]
-                line_container = None
-                if boxes and is_prose_line:
-                    x, y = min(b.x for b in boxes), min(b.y for b in boxes)
-                    line_container = TextContainerDetector.containing(panels,
-                        Rect(round(x), round(y), round(max(b.x+b.width for b in boxes)-x),
-                             round(max(b.y+b.height for b in boxes)-y)))
-                for word in line.words:
-                    box = word.bounding_rect
-                    rect = Rect(round(box.x), round(box.y), round(box.width), round(box.height))
-                    container = line_container if is_prose_line else TextContainerDetector.containing(panels, rect)
-                    # Sentence grammar must not join different desktop columns.
-                    separated = previous_box and box.x - (previous_box.x + previous_box.width) > max(24, box.height * (2.5 if is_prose_line else 1.05))
-                    if not runs or container != runs[-1][0] or separated:
-                        runs.append((container, []))
-                    runs[-1][1].append(word)
-                    previous_box = box
-                for container, words in runs:
-                    numeric_count = sum(bool(re.fullmatch(r'\d+(?:\.\d+)?', w.text)) for w in words)
-                    value_sentence = any(re.search(r'[$£€%()]|\d+[.,]\d|\d+x\b', w.text) for w in words) or bool(re.match(r'^\s*[•●▪·*\-–]', ' '.join(w.text for w in words)))
-                    # A number inside a phrase ("Level 7 Ranger") belongs to it;
-                    # only label/value rows ("Health 85 / 100") are split.
-                    phrase_number = bool(words) and not re.fullmatch(r'[\d.,/%]+', words[-1].text)
-                    if numeric_count and len(words) <= min(4, numeric_count * 3) and not value_sentence and not is_prose_line and not phrase_number and not any(w.text.casefold() in prose for w in words):
-                        # Values stay in the game, untouched. Each label has its
-                        # own bounds and inherits its own cell, never a grid union.
-                        label = []
-                        for word in words:
-                            if re.fullmatch(r'\d+(?:\.\d+)?', word.text):
-                                append_words(label, container, standalone=True)
-                                label = []
-                                box = word.bounding_rect
-                                self.last_values.append(Rect(round(box.x / scale), round(box.y / scale),
-                                    round(box.width / scale), round(box.height / scale)))
-                            else:
-                                label.append(word)
-                        append_words(label, container, standalone=True)
-                    else:
-                        compact_label = len(words) <= 2 and not any(w.text.casefold() in prose for w in words) and not re.search(r'[.!?]$', words[-1].text)
-                        line_height = max(word.bounding_rect.height for word in words)
-                        append_words(words, container, standalone=bool(container and container.h < min(70, line_height * 2.2)) or compact_label)
             for block, tokens, boxes, uncertain in clock_lines:
                 for index in uncertain:
                     box = boxes[index]
@@ -128,8 +104,89 @@ class WindowsOcrProvider:
         finally:
             bitmap.close()
 
+    def _blocks(self, image, found, scale):
+        """Translatable lines, split at columns and values, from recognized words."""
+        lines = []
+        clock_lines = []
+        from .numeric_ocr import UNCLEAR_CLOCK
+        from .text import clean_source_text
+        # Positions of values left untranslated in the game ("85 / 100"),
+        # so overlays can keep clear of them.
+        self.last_values = []
+        from .layout import TextContainerDetector
+        panels = TextContainerDetector().detect(image)
+        prose = {'you', 'your', 'i', 'my', 'the', 'a', 'an', 'to', 'before', 'after', 'until', 'then', 'find', 'need', 'have', 'wait', 'collect', 'bring', 'is', 'are'}
+
+        def append_words(words, container=None, standalone=False):
+            if not words:
+                return
+            boxes = [word.bounding_rect for word in words]
+            x, y = min(b.x for b in boxes), min(b.y for b in boxes)
+            right = max(b.x + b.width for b in boxes)
+            bottom = max(b.y + b.height for b in boxes)
+            converted = Rect(*(round(v / scale) for v in (container.x, container.y, container.w, container.h))) if container else None
+            tokens = [word.text for word in words]
+            block = TextBlock(clean_source_text(' '.join(tokens)),
+                Rect(round(x / scale), round(y / scale), round((right - x) / scale), round((bottom - y) / scale)),
+                standalone=standalone, container=converted)
+            lines.append(block)
+            uncertain = [i for i, word in enumerate(tokens) if i and UNCLEAR_CLOCK.fullmatch(word)
+                         and tokens[i - 1].casefold() in ('at', 'before', 'after', 'until', 'from', 'by')]
+            if uncertain:
+                clock_lines.append((block, tokens, boxes, uncertain))
+
+        for line in found:
+            runs = []
+            previous_box = None
+            is_prose_line = len(line.words) >= 3 and any(w.text.casefold().strip('.,!?') in prose for w in line.words)
+            boxes = [word.bounding_rect for word in line.words]
+            line_container = None
+            if boxes and is_prose_line:
+                x, y = min(b.x for b in boxes), min(b.y for b in boxes)
+                line_container = TextContainerDetector.containing(panels,
+                    Rect(round(x), round(y), round(max(b.x+b.width for b in boxes)-x),
+                         round(max(b.y+b.height for b in boxes)-y)))
+            for word in line.words:
+                box = word.bounding_rect
+                rect = Rect(round(box.x), round(box.y), round(box.width), round(box.height))
+                container = line_container if is_prose_line else TextContainerDetector.containing(panels, rect)
+                # Sentence grammar must not join different desktop columns.
+                separated = previous_box and box.x - (previous_box.x + previous_box.width) > max(24, box.height * (2.5 if is_prose_line else 1.05))
+                if not runs or container != runs[-1][0] or separated:
+                    runs.append((container, []))
+                runs[-1][1].append(word)
+                previous_box = box
+            for container, words in runs:
+                numeric_count = sum(bool(re.fullmatch(r'\d+(?:\.\d+)?', w.text)) for w in words)
+                value_sentence = any(re.search(r'[$£€%()]|\d+[.,]\d|\d+x\b', w.text) for w in words) or bool(re.match(r'^\s*[•●▪·*\-–]', ' '.join(w.text for w in words)))
+                # A number inside a phrase ("Level 7 Ranger") belongs to it;
+                # only label/value rows ("Health 85 / 100") are split.
+                phrase_number = bool(words) and not re.fullmatch(r'[\d.,/%]+', words[-1].text)
+                if numeric_count and len(words) <= min(4, numeric_count * 3) and not value_sentence and not is_prose_line and not phrase_number and not any(w.text.casefold() in prose for w in words):
+                    # Values stay in the game, untouched. Each label has its
+                    # own bounds and inherits its own cell, never a grid union.
+                    label = []
+                    for word in words:
+                        if re.fullmatch(r'\d+(?:\.\d+)?', word.text):
+                            append_words(label, container, standalone=True)
+                            label = []
+                            box = word.bounding_rect
+                            self.last_values.append(Rect(round(box.x / scale), round(box.y / scale),
+                                round(box.width / scale), round(box.height / scale)))
+                        else:
+                            label.append(word)
+                    append_words(label, container, standalone=True)
+                else:
+                    compact_label = len(words) <= 2 and not any(w.text.casefold() in prose for w in words) and not re.search(r'[.!?]$', words[-1].text)
+                    line_height = max(word.bounding_rect.height for word in words)
+                    append_words(words, container, standalone=bool(container and container.h < min(70, line_height * 2.2)) or compact_label)
+        return lines, clock_lines
+
     async def recognize_text(self, image):
         """Small selective retries use raw text, without UI-label/value filtering."""
+        if self.engine is None:
+            found = await asyncio.get_running_loop().run_in_executor(self.reader_worker, self._read_lines, image, 1.0)
+            return ' '.join(word.text for line in found for word in line.words)
         from winrt.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat, BitmapAlphaMode
         from winrt.windows.storage.streams import Buffer
         bgra = cv2.cvtColor(image, cv2.COLOR_BGR2BGRA) if image.shape[2] == 3 else image.copy()
@@ -149,8 +206,17 @@ class OcrService:
         self.last_lines = []
         self.last_audit = {}
 
-    async def read(self, image, manual=False, audit=True):
+    async def read(self, image, manual=False, audit=True, moving=False, scale=.67):
         self.area_width = image.shape[1]
+        stand_in = getattr(self.provider, 'engine', self) is None
+        if (moving or stand_in) and hasattr(self.provider, 'recognize_moving'):
+            # This reader finds small and low-contrast lines by itself; the
+            # audits below exist for what Windows OCR leaves out.
+            lines = await self.provider.recognize_moving(image, self.provider.still_scale(image) if stand_in else scale)
+            if lines is not None:
+                self.last_lines = lines
+                self.last_values = [TextBlock('', r) for r in self.provider.last_values]
+                return [b for b in self._group(lines, manual) if not self.text_filter.reason(b, manual)]
         self.last_lines = await self.provider.recognize(image)
         self.last_values = [TextBlock('', r) for r in getattr(self.provider, 'last_values', [])]
         if not audit:

@@ -3,6 +3,7 @@ import math
 from PySide6.QtCore import Qt, QRect, QRectF, QPoint, QTimer, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QPainter, QPen, QTextDocument, QFont, QTextOption, QCursor
 from PySide6.QtWidgets import QWidget, QApplication
+from .languages import is_arabic
 from .models import Rect, neighboring_line_pitch
 from .windows import exclude_capture, physical_monitors
 
@@ -54,8 +55,9 @@ def place_overlay(source, width, height, screen, occupied, preference="Below"):
 
 
 class ArabicSurface(QWidget):
-    def __init__(self, appearance, text, floating=False):
+    def __init__(self, appearance, text, floating=False, rtl=True):
         super().__init__()
+        self.rtl = rtl  # False for English shown over Arabic.
         self.appearance, self.text = appearance, text
         if floating:
             self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
@@ -74,12 +76,12 @@ class ArabicSurface(QWidget):
         font = QFont(a.font)
         font.setPixelSize(a.font_size)
         self.document.setDefaultFont(font)
-        option = QTextOption(Qt.AlignRight)
-        option.setTextDirection(Qt.RightToLeft)
+        option = QTextOption(Qt.AlignRight if self.rtl else Qt.AlignLeft)
+        option.setTextDirection(Qt.RightToLeft if self.rtl else Qt.LeftToRight)
         option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.document.setDefaultTextOption(option)
         from .formatting import display_values
-        self.document.setPlainText(display_values(self.text))
+        self.document.setPlainText(display_values(self.text) if self.rtl else self.text)
         self.document.setTextWidth(max(100, a.max_width - a.padding * 2))
         ideal = max(140, min(a.max_width - a.padding * 2, self.document.idealWidth()))
         self.document.setTextWidth(ideal)
@@ -298,7 +300,7 @@ class ArabicSurface(QWidget):
         if getattr(self, 'collapsed', False):
             p.setPen(QColor(a.text_color))
             p.setFont(QFont('Segoe UI', 10))
-            p.drawText(self.rect(), Qt.AlignCenter, 'العربية')
+            p.drawText(self.rect(), Qt.AlignCenter, 'العربية' if self.rtl else 'English')
             return
         if self.compact_line:
             document = self.document.size()
@@ -324,8 +326,8 @@ class ArabicSurface(QWidget):
 
 
 class TranslationOverlay(ArabicSurface):
-    def __init__(self, appearance, text):
-        super().__init__(appearance, text, floating=True)
+    def __init__(self, appearance, text, rtl=True):
+        super().__init__(appearance, text, floating=True, rtl=rtl)
         # Ordinary translations are retired by source tracking, never by age.
         # The timer is reserved for short failure/status notices.
         self.notice = False
@@ -506,7 +508,12 @@ class OverlayManager:
         if result.notice:
             a = replace(a, position='Below', duration=4, persistence=False, max_width=420, font_size=20)
         a = replace(a, max_width=min(a.max_width, bounds.w - 20))
-        overlay = TranslationOverlay(a, result.arabic)
+        # Arabic grows into free space on the right of an English line, English
+        # into the free space on the left of an Arabic one: the same layout,
+        # computed on mirrored rectangles.
+        overlay = TranslationOverlay(a, result.arabic,
+            rtl=is_arabic(result.arabic) if result.notice else not is_arabic(result.source))
+        side = (lambda r: r) if overlay.rtl else (lambda r: Rect(-r.right, r.y, r.w, r.h))
         overlay.notice = result.notice
         if a.position == 'Replace' and not overlay.capture_excluded:
             # Retry with the native window shown, without flashing or taking focus.
@@ -518,12 +525,13 @@ class OverlayManager:
                 self.report("Capture exclusion is unavailable; overlays are placed beside text.")
         avoid = [physical_to_logical(r)[1] for r in result.avoid_regions]
         if a.position == 'Replace':
+            source, bounds, avoid = side(source), side(bounds), [side(r) for r in avoid]
             # Grow only into free space: never over a neighbouring value
             # ("Health 85 / 100") or other text on the same row.
             right_limit = row_limit(source, avoid)
             if result.container:
                 # Inside a panel/cell: grow up to its inner edge, never past it.
-                edge = physical_to_logical(result.container)[1].right - 4
+                edge = side(physical_to_logical(result.container)[1]).right - 4
                 right_limit = edge if right_limit is None else min(right_limit, edge)
             if right_limit is not None:
                 # Always at least cover the English itself.
@@ -541,7 +549,7 @@ class OverlayManager:
             # Never grow down over the next line of text or another overlay
             # (wrapped chat messages, stacked dialogue): use spare width first,
             # then smaller type, before taking more height.
-            others = avoid + [Rect(w.x(), w.y(), w.width(), w.height()) for key, w in self.windows.items()
+            others = avoid + [side(Rect(w.x(), w.y(), w.width(), w.height())) for key, w in self.windows.items()
                               if key != result.id and w.isVisible() and not w.closing]
             bottom = column_limit_below(source, others)
             if bottom is not None and not getattr(overlay, 'single_line', False):
@@ -553,8 +561,8 @@ class OverlayManager:
         occupied = [Rect(w.x(), w.y(), w.width(), w.height()) for w in self.windows.values() if w.isVisible() and not w.closing]
         occupied += avoid
         if a.position == 'Replace':
-            rect = Rect(max(bounds.x, min(source.x - overlay.fit_margin, bounds.right - overlay.width())),
-                max(bounds.y, min(source.y - overlay.fit_margin, bounds.bottom - overlay.height())), overlay.width(), overlay.height())
+            rect = side(Rect(max(bounds.x, min(source.x - overlay.fit_margin, bounds.right - overlay.width())),
+                max(bounds.y, min(source.y - overlay.fit_margin, bounds.bottom - overlay.height())), overlay.width(), overlay.height()))
         elif replacing and not restyle and a.position == previous.appearance.position:
             # Keep a growing line's subtitle where the reader already looks.
             rect = Rect(previous.x(), previous.y(), overlay.width(), overlay.height())
@@ -597,7 +605,8 @@ class OverlayManager:
             extra = max(0, overlay.width() - source.w)
             overlay._fit_pitched_line(source, extra, overlay.document.defaultFont().pixelSize(), room)
             bounds = screen.availableGeometry()
-            overlay.move(max(bounds.left(), min(source.x, bounds.right() + 1 - overlay.width())), source.y)
+            left = source.x if overlay.rtl else source.right - overlay.width()
+            overlay.move(max(bounds.left(), min(left, bounds.right() + 1 - overlay.width())), source.y)
 
     def _expired(self, key, overlay):
         """A timed overlay ended; forget its bookkeeping like a removal."""

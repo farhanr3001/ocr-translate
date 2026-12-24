@@ -10,6 +10,8 @@ import re
 import cv2
 import numpy as np
 
+from .languages import is_arabic
+
 
 def _strokes(gray, kernel, dark):
     return cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT if dark else cv2.MORPH_TOPHAT, kernel)
@@ -135,9 +137,25 @@ SHORT = set("""am an as at be by do go ha he hi hm if in is it me my no of oh ok
     tv uh um up us we ye yo mr ms dr hp xp mp vs ad id""".split())
 
 
+def _arabic_quality(text):
+    """No word list: real Arabic is made of ordinary-length runs of letters."""
+    words = re.findall('[\u0621-\u064a]+', text)
+    if not words:
+        return 0.0
+    total = sum(min(len(word), 8) for word in words)
+    score = sum(min(len(word), 8) for word in words if 2 <= len(word) <= 14 or word == 'و') / total
+    if re.search('[^\u0600-\u06ff\x20-\x7e“”«»–—…•·°£€]', text):
+        score -= .25
+    if re.search(r'(.)\1\1\1', text):
+        score -= .25
+    return max(0.0, score)
+
+
 def quality(text):
     """0..1: how much a reading looks like real English rather than OCR noise."""
     from .text import plausible_word
+    if is_arabic(text):
+        return _arabic_quality(text)
     words = re.findall(r"[A-Za-z]+(?:['’][A-Za-z]+)?", text)
     if not words:
         return 0.0
@@ -168,7 +186,7 @@ def quality(text):
 
 def believable(text):
     """Good enough to show straight away and correct in place if need be."""
-    words = re.findall(r'[A-Za-z]{2,}', text)
+    words = re.findall('[A-Za-z]{2,}|[\u0621-\u064a]{2,}', text)
     return bool(words) and quality(text) >= (.8 if len(words) >= 4 else .99)
 
 

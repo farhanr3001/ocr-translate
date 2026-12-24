@@ -8,6 +8,16 @@ DEFAULT_ARABIC = dict(zip(
      'تطبيق', 'تأكيد', 'نعم', 'لا', 'موافق', 'حفظ', 'تحميل', 'القائمة', 'تخطي']))
 
 
+def arabic_labels(settings):
+    """Arabic wording of the ignored labels, for reading Arabic screens."""
+    from .text import label_key
+    ignored = {label_key(word) for word in settings.ignored}
+    labels = [word for word in settings.ignored if not label_key(word).isascii()]
+    for source in (settings.ignored_translations, DEFAULT_ARABIC):
+        labels += [arabic for word, arabic in source.items() if arabic and label_key(word) in ignored]
+    return labels
+
+
 def reference_translation(english, custom, store):
     from .text import label_key
     key = label_key(english)

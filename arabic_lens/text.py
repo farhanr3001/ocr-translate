@@ -3,6 +3,7 @@ import html
 import unicodedata
 from pathlib import Path
 from functools import lru_cache
+from .languages import ARABIC, is_arabic, plain_arabic, source_of
 from .models import TextBlock, Rect
 
 
@@ -10,12 +11,14 @@ def normalize(text):
     text = clean_source_text(text)
     text = unicodedata.normalize("NFKC", text).translate(str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "–": "-", "—": "-"}))
     text = re.sub(r"\s+", " ", text).strip().casefold()
+    if ARABIC.search(text):
+        text = plain_arabic(text)
     # Periods at the end are equivalent, but retain questions/exclamations and internal punctuation.
     return text.rstrip(".").strip()
 
 
 def western_digits(text):
-    return text.translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')).replace('٫', '.')
+    return text.translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')).replace('٫', '.').replace('٬', ',')
 
 
 def clean_translation(text):
@@ -62,7 +65,13 @@ def preserves_acronyms(source, translated):
 
 
 def label_key(text):
-    return re.sub(r"[^a-z0-9 ]", "", normalize(text)).strip()
+    text = normalize(text)
+    return re.sub('[^0-9 \u0621-\u064a]' if is_arabic(text) else r"[^a-z0-9 ]", "", text).strip()
+
+
+# A gauge or timer ("9 m/s", "x4.0", "117 m"): it changes constantly and is
+# read at a glance, so it stays in the game like any other value.
+READOUT = re.compile(r'\W*x?\d[\d.,:/]*\s*(?:m|km|cm|mm|m/s|km/h|mph|kph|kmh|kg|g|lbs?|ft|yd|s|ms|hp|xp|mp|fps|ping|°[cf]?|x)?\W*', re.IGNORECASE)
 
 
 class TextFilterService:
@@ -70,6 +79,8 @@ class TextFilterService:
         self.settings = settings
 
     def reason(self, block: TextBlock, manual=False):
+        if source_of(self.settings) == 'ar':
+            return self._arabic_reason(block, manual)
         text = block.text.strip()
         letters = re.findall(r"[A-Za-z]", text)
         if block.confidence is not None and block.confidence < 0.5:
@@ -78,7 +89,7 @@ class TextFilterService:
         if not letters or len(letters) / max(1, len(re.sub(r"\s", "", lexical))) < 0.5:
             return "not English / noisy text"
         words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text)
-        if re.fullmatch(r'\s*\d[\d.,]*\s*[kmb]\s*',text,re.IGNORECASE):
+        if re.fullmatch(r'\s*\d[\d.,]*\s*[kmb]\s*',text,re.IGNORECASE) or READOUT.fullmatch(text):
             return 'numeric value'
         if re.fullmatch(r'(?:[lLIi1zg68sS]|LO)[oO0]{1,2}|[oO]{2,4}', re.sub(r'[\s.,\-–|]', '', text)) and not re.fullmatch(r'\W*Zoo\W*|\W*[Ss]o\W*|\W*[Ll]o\W*', text):
             return 'numeric value'  # "600", "200" on a scale or gauge read as "goo", "zoo".
@@ -105,9 +116,34 @@ class TextFilterService:
                 return "noisy text"
         return ""
 
+    def _arabic_reason(self, block, manual):
+        text = block.text.strip()
+        letters = ARABIC.findall(text)
+        if block.confidence is not None and block.confidence < .5:
+            return 'low confidence'
+        lexical = re.sub(r'[$£€]?\d+(?:[.,:/]\d+)*%?', '', text)
+        if not letters or len(letters) / max(1, len(re.sub(r'\s', '', lexical))) < .5:
+            return 'not Arabic / noisy text'
+        if len(letters) == 1:
+            return 'single glyph / icon'
+        if max(map(len, text.split())) > 28:
+            return 'noisy text'
+        if not manual:
+            if self.settings.filter_ui and self.is_ui_label(text):
+                return 'simple UI label'
+            # Scenery read as text comes out as one short, uncertain "word".
+            if len(letters) <= 3 and block.confidence is not None and block.confidence < .85:
+                return 'noisy text'
+        return ''
+
     def is_ui_label(self, text):
         key = label_key(text)
-        ignored = {label_key(t) for t in self.settings.ignored}
+        if source_of(self.settings) == 'ar':
+            # The same list, matched by its Arabic column.
+            from .ignore_labels import arabic_labels
+            ignored = {label_key(t) for t in arabic_labels(self.settings)}
+        else:
+            ignored = {label_key(t) for t in self.settings.ignored}
         return bool(key) and key in ignored
 
 
@@ -139,7 +175,11 @@ def watch_context(blocks):
     return list(unique.values())
 
 
-TERMINATED = re.compile(r'[.!?…]["”’\')\]]*$')
+TERMINATED = re.compile(r'[.!?…؟]["”’\')\]]*$')
+
+
+# "Name:" or "Goal:" before the words; the reader sometimes sees ؛ for the colon.
+ARABIC_SPEAKER = re.compile('^\\s*[\u0621-\u064a]{2,15}(?: [\u0621-\u064a]{2,15})?\\s?[:؛]')
 
 
 def _char_width(line):
@@ -180,6 +220,12 @@ def hard_line_break(previous, line, column_width, area_width=None):
     if TERMINATED.search(previous.text.rstrip()):
         return True
     words = line.text.split()
+    if is_arabic(line.text) and len(words) >= 3 and len(previous.text.split()) >= 3:
+        # Arabic has no capitals to tell a new line from a wrapped one.
+        # Centred subtitles are one sentence, whichever line is longer.
+        a, b = previous.rect, line.rect
+        if abs(a.x + a.right - b.x - b.right) < 2 * b.h and abs(a.right - b.right) > b.h * .5:
+            return False
     if not words or re.match(r'[a-z]', words[0]):
         # A lowercase start is the strongest continuation signal ("Continue /
         # through the tunnel"), even when the first line is unusually short.
@@ -200,6 +246,13 @@ def hard_line_break(previous, line, column_width, area_width=None):
     return False
 
 
+def _same_arabic_column(block, line):
+    """An Arabic paragraph shares its right edge; subtitles share their centre."""
+    last = getattr(block, '_last_line', block).rect
+    return (abs(last.right - line.rect.right) < line.rect.h
+            or abs(last.x + last.right - line.rect.x - line.rect.right) < 2 * line.rect.h)
+
+
 def group_lines(lines, area_width=None):
     """Join vertically adjacent lines in the same column, never individual words."""
     blocks = []
@@ -212,18 +265,20 @@ def group_lines(lines, area_width=None):
                     max(widths.get(id(last), last.rect.w), widths.get(id(line), line.rect.w)), area_width):
                 continue
             from .chat import is_speaker_line
-            if is_speaker_line(line.text):
+            if is_speaker_line(line.text) or ARABIC_SPEAKER.match(line.text):
                 break  # Every chat/dialogue speaker line starts its own block.
             if is_list_item(line.text) or is_list_item(block.text):
                 # Each bullet/numbered item is a separate translation anchor.
                 # An indented continuation can still belong to that item.
-                if is_list_item(line.text) or line.rect.x <= block.rect.x + 5:
+                indented = (line.rect.right < block.rect.right - 5 if is_arabic(block.text)
+                            else line.rect.x > block.rect.x + 5)
+                if is_list_item(line.text) or not indented:
                     continue
             if block.text.rstrip().endswith(':'):
                 continue
             continuation = (not line.container and not block.container
                 and not re.search(r'[.!?:]$', block.text.rstrip())
-                and bool(re.match(r'[a-z]',line.text))
+                and (bool(re.match(r'[a-z]',line.text)) or is_arabic(line.text) and _same_arabic_column(block, line))
                 and (len(block.text.split()) >= 4 or len(line.text.split()) >= 3))
             if (line.standalone or block.standalone) and not continuation:
                 continue
@@ -270,7 +325,7 @@ def align_list_columns(blocks):
     """RTL bullets share one right edge while retaining separate row anchors."""
     runs, run = [], []
     for block in blocks:
-        if is_list_item(block.text) and (not run or (block.container == run[-1].container and abs(block.rect.x - run[-1].rect.x) < 12 and 0 <= block.rect.y - run[-1].rect.bottom <= max(12, block.rect.h))):
+        if is_list_item(block.text) and (not run or (block.container == run[-1].container and abs((block.rect.right - run[-1].rect.right) if is_arabic(block.text) else (block.rect.x - run[-1].rect.x)) < 12 and 0 <= block.rect.y - run[-1].rect.bottom <= max(12, block.rect.h))):
             run.append(block)
         else:
             if run: runs.append(run)
@@ -278,6 +333,14 @@ def align_list_columns(blocks):
     if run: runs.append(run)
     for run in runs:
         if len(run) < 2:
+            continue
+        if is_arabic(run[0].text):
+            # English rows line up at the left of the Arabic list.
+            left = min(block.rect.x for block in run)
+            for block in run:
+                widened = Rect(left, block.rect.y, block.rect.right - left, block.rect.h)
+                if not any(other not in run and other.rect.overlap(widened) > .1 for other in blocks):
+                    block.rect = widened
             continue
         right = max(block.rect.right for block in run)
         for block in run:

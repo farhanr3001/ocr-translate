@@ -51,6 +51,8 @@ class Settings:
     auto_check_updates: bool = True
     update_last_prompt_version: str = ""
     update_last_prompt_time: float = 0.0
+    # Read from the screen; translations appear in the other language.
+    source_language: str = "en"
     provider: str = "Built-in offline"
     endpoint: str = ""
     model: str = ""
@@ -186,6 +188,8 @@ class SettingsService:
             self.settings.watch_presets = [dict(p, areas=clean_areas(p.get('areas')),
                 origin=(clean_areas([p.get('origin')]) or [None])[0]) for p in self.settings.watch_presets[:50]
                 if isinstance(p, dict) and isinstance(p.get('name'), str) and isinstance(p.get('areas'), list) and clean_areas(p.get('areas'))]
+            if self.settings.source_language not in ('en', 'ar'):
+                self.settings.source_language = 'en'
             if self.settings.watch_startup not in ('fullscreen', 'new', 'previous', 'presets'):
                 self.settings.watch_startup = 'new'
             defaults = Settings().shortcuts
