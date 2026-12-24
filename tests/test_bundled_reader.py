@@ -187,5 +187,6 @@ def test_a_checkbox_before_a_label_is_not_a_letter():
 
 def test_scraps_of_text_are_not_lines():
     assert bundled_reader.scrap([('i', Rect(0, 0, 15, 40))]) and bundled_reader.scrap([('Mar', Rect(0, 0, 17, 6))])
-    for word in ('5', 'OK', 'Map'):
+    assert bundled_reader.scrap([('ooo', Rect(0, 0, 40, 14)), ('_', Rect(50, 0, 9, 14))])
+    for word in ('5', '55', 'OK', 'Map'):
         assert not bundled_reader.scrap([(word, Rect(0, 0, 30, 14))])

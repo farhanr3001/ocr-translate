@@ -497,6 +497,35 @@ class TextScene:
             added.append(segment.id)
         return added, updated, moved, removed, replaced
 
+    def rejoined(self, blocks):
+        """Blocks with the pieces of a known row put together again.
+
+        Over moving scenery one look reads "Tag him" and the next "Tag", "him".
+        Two pieces that make up the row as it was read before are that row.
+        """
+        for segment in self.segments.values():
+            if segment.rect.h >= segment.line_height * 1.6 or ' ' not in segment.key:
+                continue
+            row = [b for b in blocks if b.rect.h < segment.line_height * 1.8
+                   and min(b.rect.bottom, segment.rect.bottom) - max(b.rect.y, segment.rect.y) >= .6 * min(b.rect.h, segment.rect.h)
+                   and b.rect.x < segment.rect.right and segment.rect.x < b.rect.right]
+            if len(row) != 2:
+                continue
+            left, right = sorted(row, key=lambda b: b.rect.x)
+            key, end = normalize(f'{left.text} {right.text}'), normalize(right.text)
+            if (not end or right.rect.x - left.rect.right > segment.line_height * 1.5 or not segment.key.endswith(end)
+                    or key != segment.key and not same_line_reread(segment.key, key)
+                    or similarity(segment.key, key) <= similarity(segment.key, normalize(left.text))):
+                continue
+            box = left.rect.union(right.rect)
+            whole = TextBlock(left.text, Rect(box.x, left.rect.y, box.w, left.rect.h), left.confidence,
+                left.standalone, left.container, icons=left.icons)
+            whole.text, whole.icons = joined(whole, right)
+            if hasattr(left, '_offset'):
+                whole._offset = left._offset
+            blocks = [whole if b is left else b for b in blocks if b is not right]
+        return blocks
+
     @staticmethod
     def _unmoved(segment, block, image):
         a, b, slack = segment.rect, block.rect, max(4, segment.line_height * .6)
@@ -512,7 +541,13 @@ class TextScene:
         """The chosen reading's words at the place the line was just seen."""
         if chosen is latest:
             return latest
-        result = TextBlock(chosen.text, latest.rect, latest.confidence, latest.standalone, latest.container, icons=chosen.icons)
+        rect, line, whole, seen = latest.rect, first_line_height(latest), normalize(chosen.text), normalize(latest.text)
+        if (chosen.rect.w > rect.w and max(rect.h, chosen.rect.h) < line * 1.6
+                and len(whole) > len(seen) + 1 and whole.startswith(seen[:-1])):
+            # This look lost the row's last word. The row still reaches that far:
+            # the word alone must not pass for a text of its own.
+            rect = Rect(rect.x, rect.y, chosen.rect.w, rect.h)
+        result = TextBlock(chosen.text, rect, latest.confidence, latest.standalone, latest.container, icons=chosen.icons)
         for attribute in ('_last_line', '_lines', '_offset'):
             if hasattr(latest, attribute):
                 setattr(result, attribute, getattr(latest, attribute))

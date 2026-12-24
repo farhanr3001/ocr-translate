@@ -244,9 +244,10 @@ def pictures_apart(glyphs):
 
 
 def scrap(words):
-    """A lone letter or a sliver of a word: nothing anyone could read there."""
-    letters = [c for text, _ in words for c in text if c.isalnum()]
-    return max(r.h for _, r in words) < 7 or len(letters) == 1 and letters[0].isalpha()
+    """A lone letter, one letter repeated ("ooo _": a row of round things) or a
+    sliver of a word: nothing anyone could read there."""
+    letters = {c for text, _ in words for c in text.casefold() if c.isalnum()}
+    return max(r.h for _, r in words) < 7 or len(letters) == 1 and min(letters).isalpha()
 
 
 def without_marker(words):

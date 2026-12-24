@@ -56,6 +56,25 @@ def test_a_better_reading_replaces_a_garbled_first_one():
     assert only(scene).text == line and updated == [only(scene).id]
 
 
+def test_the_last_word_read_apart_is_no_text_of_its_own():
+    scene, line, short = TextScene('t'), 'Keep the target in view to Tag him', 'Keep the target in view to Tag'
+    for step in (1, 2):
+        read(scene, line, draw(scenery(step), line), 1 + step / 10)
+    whole = only(scene).rect
+    left = block(short)
+    last = TextBlock('him', Rect(left.rect.right + 14, left.rect.y - 3, whole.right - left.rect.right - 14, left.rect.h + 2))
+    for step in range(3, 7):
+        added, *_ = scene.reconcile(scene.rejoined([left, last]), [AREA], draw(scenery(step), line), 1 + step / 10)
+        assert not added and only(scene).text == line and only(scene).rect.w == whole.w
+    # Another short text beside the line stays a text of its own.
+    other = TextBlock('Skip', Rect(whole.right + 20, whole.y, 50, whole.h))
+    kept = scene.rejoined([left, last, other])
+    assert [b.text for b in kept] == [line, 'Skip']
+    # Two pieces that are not the known row are left as they were read.
+    apart = [left, TextBlock('Exit', last.rect)]
+    assert scene.rejoined(apart) == apart
+
+
 def test_a_missed_read_keeps_words_that_are_still_drawn_but_not_forever():
     scene, line = TextScene('t'), 'Wait here for the next train'
 

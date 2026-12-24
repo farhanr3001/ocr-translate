@@ -178,6 +178,20 @@ def contained_text(small_text, small_rect, large_text, large_rect):
     return bool(small) and len(large) > len(small) + 3 and small in large
 
 
+def cut_from_line(small_text, small_rect, large_text, large_rect, large_line):
+    """A tile's edge may cut a row anywhere and leave one word of it.
+
+    `large_line` is the height of the longer reading's type. Within a single
+    row the place alone decides: both units looked at the same pixels, so a
+    word there is part of the row however it was read ("-Tag", "Taz").
+    """
+    if large_rect.h > large_line * 1.6 or len(small_text) >= len(large_text) * .6 or not believable(large_text):
+        return False
+    inside = small_rect.intersect(large_rect)
+    return (large_rect.w >= small_rect.w * 1.5 and small_rect.h <= large_rect.h * 1.6
+            and inside.w >= small_rect.w * .9 and inside.h >= small_rect.h * .6)
+
+
 def typical_line_height(segment, segments):
     """One text size for a whole Watch area (or Quick selection).
 
@@ -222,6 +236,7 @@ def reconcile_zone_blocks(engine, state, bounds, blocks):
     overlap. A block that is merely part of another unit's longer block is a
     duplicate; a shorter block held by another unit yields to the longer one.
     """
+    from .scene import first_line_height
     kept = []
     for block in blocks:
         absolute = Rect(bounds.x+block.rect.x,bounds.y+block.rect.y,block.rect.w,block.rect.h)
@@ -233,11 +248,13 @@ def reconcile_zone_blocks(engine, state, bounds, blocks):
             for segment in list(other['scene'].segments.values()):
                 old_rect = Rect(other_bounds.x+segment.rect.x,other_bounds.y+segment.rect.y,segment.rect.w,segment.rect.h)
                 same = same_place_text(block.text, absolute, segment.text, old_rect)
-                if contained_text(block.text,absolute,segment.text,old_rect) or (
+                if contained_text(block.text,absolute,segment.text,old_rect) or cut_from_line(
+                        block.text, absolute, segment.text, old_rect, segment.line_height) or (
                         same and len(block.text) <= len(segment.text) + 3):
                     duplicate = True
                     break
-                if contained_text(segment.text,old_rect,block.text,absolute) or same:
+                if contained_text(segment.text,old_rect,block.text,absolute) or cut_from_line(
+                        segment.text, old_rect, block.text, absolute, first_line_height(block)) or same:
                     engine._retire_segment(other, segment.id)
             if duplicate: break
         if not duplicate: kept.append(block)
@@ -1102,6 +1119,7 @@ class Engine(QObject):
                 blocks.append(moved)
         state['ocr_lines'] = [r for r in state.get('ocr_lines', [])
             if not any(r.intersect(a).w * r.intersect(a).h >= r.w * r.h * .5 for a in areas)] + seen_lines
+        blocks = scene.rejoined(blocks)
         blocks = reconcile_zone_blocks(self, state, bounds, blocks)
         blocks = scene.split_by_history(blocks)
         blocks = keep_unchanged_watch_lines(scene, blocks, image, np, state.get('verified_rows'))
