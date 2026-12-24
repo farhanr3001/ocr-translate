@@ -31,7 +31,7 @@ RUN_ON = (re.compile('([A-Za-z]+[a-z])([A-Z0-9]{1,5})'), re.compile('([A-Z0-9]{1
           re.compile(r'((?i:press|holding|hold|tap|click|push|hit|use))(\w{1,4})'),
           re.compile('((?i:space|tab|ctrl|alt|esc|shift|enter))((?i:to|or|and))'))
 # An emoji read into the number before it: "at 8D". Units are left alone.
-COUNTED = re.compile(r'(\d{1,3})(?!(?i:am|pm|st|nd|rd|th|k|m|g|s|h|x|v|p|d|cm|mm|km|kg|gb|mb|hz|px|hp|xp|mp|up|in|ft|lb|oz)$)([A-Za-z]{1,2})')
+COUNTED = re.compile(r'(\d{1,3})(?!(?i:am|pm|st|nd|rd|th|k|m|s|h|x|v|p|cm|mm|km|kg|gb|mb|hz|px|hp|xp|mp|up|in|ft|lb|oz)$)([A-Za-z]{1,2})')
 # A button's own lettering ("E", "L2"), or what a round one is misread as.
 KEY = re.compile('[A-Za-z0-9]|[A-Z][0-9]{1,2}|[LRZ][TBSLR123]|(?i:tab|alt|esc|del|ctrl|shift|space|enter)')
 # Numbers and punctuation stand for themselves: "(5)", "250", "&", "...".
@@ -41,7 +41,9 @@ BUTTON_VERB = re.compile('press|hold|holding|tap|click|push|hit|use', re.I)
 # Before a single sign these ask for a button as well: "Turn (stick) to".
 PROMPT_VERB = re.compile(BUTTON_VERB.pattern + '|pressing|tapping|clicking|using|turn|rotate|move|pull', re.I)
 # What an emoji without letters in it is read as. A look at the ink decides.
-STRAY = re.compile('[*"“”‘’\'«»•·…^~=%<>.,]{1,3}')
+# (Not "%": in a coloured row of statistics it is as good as a drawing.)
+STRAY = re.compile('[*"“”‘’\'«»•·…^.,]{1,3}')
+SHORT_WORDS = frozenset('ad ah am an as at be by do eh ex go gg ha he hi hm if in is it la lo ma me mr ms my no of oh ok on op or ow ox pa re sh so to tv uh um up us vs we ya ye yo'.split())
 SENTENCE_WORDS = frozenset('a an the to for and or of on in at with from by you your i my is are it this that will can when until while then if not'.split())
 
 
@@ -148,7 +150,8 @@ def _apart(region, rows):
     The background is judged only from the bands above and below the letters.
     """
     band = np.concatenate([region[:rows].reshape(-1, 3), region[-rows:].reshape(-1, 3)])
-    band = band[::max(1, len(band) // 400) | 1]  # Enough to know a background by.
+    if len(band) > 6000:
+        band = band[::len(band) // 3000 | 1]  # Large type: enough to know a background by.
     ground = np.sort(band, axis=0)[len(band) // 2]
     return _most(region - ground), _share(_most(band - ground), .8)
 
@@ -184,8 +187,11 @@ def _cut(image, x0, y0, x1, y1):
 def _measure(image, words):
     """Capital height, baseline and contrast of the row's ordinary words."""
     tops, lower, bases, contrasts, tints = [], [], [], [], []
-    # Beside "me" and "a" alone an ordinary letter would look like a tall one.
-    for word in sorted(words[:8], key=lambda word: not TALL.search(word.text))[:4]:
+    near = words[:4]
+    if sum(bool(TALL.search(word.text)) for word in near) < 2:
+        # Beside "me" and "a" alone an ordinary letter would look like a tall one.
+        near = sorted(words[:8], key=lambda word: not TALL.search(word.text))[:4]
+    for word in near:
         r = word.rect
         spare = max(3, round(r.h * .3))
         region, _, y0 = _cut(image, r.x, r.y - spare, r.right, r.bottom + spare)
@@ -216,8 +222,9 @@ def _measure(image, words):
     tops = tops or lower
     if not tops or not bases:
         return None
-    # A word whose ascender was missed reports a top too low, never one too high.
-    kind = _Type(int(sorted(tops)[len(tops) // 4]), round(float(np.median(bases))), float(np.median(contrasts)),
+    # Of two the higher one, as a missed ascender is likelier than scenery that
+    # touches a word; of more the middle one.
+    kind = _Type(int(sorted(tops)[(len(tops) - 1) // 2]), round(float(np.median(bases))), float(np.median(contrasts)),
                  tints[0] > 45)
     return kind if kind.cap >= 7 else None
 
@@ -349,8 +356,8 @@ def _pictorial(blob, kind, read=(), prompt=False):
 
     `read` are the characters the reader saw in it. They were real unless the
     ink contradicts them: a frame around them, or a filled shape. After "press"
-    a single sign is a button (`prompt`), so less evidence will do: a printed
-    letter taken for its key would still show that letter.
+    a single sign is a button, after a number a coin (`prompt`), so less
+    evidence will do: a printed letter taken for its key still shows that letter.
     """
     r, cap, fill = blob.rect, kind.cap, blob.mask.mean()
     disc = fill >= .75  # A filled button may be a little smaller than the letters.
@@ -364,6 +371,8 @@ def _pictorial(blob, kind, read=(), prompt=False):
     square = .8 * r.h <= r.w <= 1.25 * r.h
     letters = [text for text in read if not PICTURE.fullmatch(text) and not STRAY.fullmatch(text)]
     if letters:
+        if not prompt and ''.join(letters).isdigit() and not (framed and r.h > cap * 1.25):
+            return False  # Numbers are often larger and heavier than the words around them.
         # A ring or a box around something is read as "O" or as a bracket.
         if framed and all(re.search(r'[OoCcD0()\[\]{}|]', text) for text in letters):
             return True
@@ -380,8 +389,6 @@ def _pictorial(blob, kind, read=(), prompt=False):
             if all(re.fullmatch(r'[Oo0()]{1,2}', text) for text in letters) and _not_printed(blob):
                 return True
         if blob.coloured and blob.whole >= .5:
-            if fill >= .7 and square and r.h >= cap * .85 and all(text in 'O0o' for text in letters):
-                return True  # A coin behind its price.
             if r.h >= height * 1.08 + .5 and r.w >= cap * .95 or fill >= .7 and r.h >= cap * .85 and r.w >= r.h * 1.12:
                 return True  # Higher or wider than a letter of this line.
         if r.h < cap * .92:
@@ -457,7 +464,8 @@ def _between(image, kind, words, start, stop):
     blobs, ink_left, ink_right = found
     cap = kind.cap
     drawn, unclear = set(), False
-    prompt = len(blobs) == 1 and _asks(words, start) and all(len(words[i].text) <= 2 for i in doubtful)
+    # (A coin may follow its price like a button follows "press".)
+    prompt = len(blobs) == 1 and (_asks(words, start) or words[start].text.isdigit()) and all(len(words[i].text) <= 2 for i in doubtful)
     for blob in blobs:
         inside = [i for i in doubtful if _holds(blob, words[i])]
         if _pictorial(blob, kind, [words[i].text for i in inside], prompt):
@@ -512,6 +520,8 @@ def _after(image, kind, words, last, moving):
         stop = []
         if len(near) > 1 and max(near[-1].rect.w, near[-1].rect.h) < cap * .4 and abs(near[-1].rect.bottom - kind.base) < cap * .2:
             stop = [near.pop()]
+        # (A full stop where nothing is drawn: a crumb of the picture.)
+        misread = [word for word in misread if not re.fullmatch('[.,]', word.text) or any(_holds(blob, word) for blob in near + stop)]
         single = prompt and len(near) == 1 and all(len(word.text) <= 2 for word in misread)
         if (near and all(_pictorial(blob, kind, _within(blob, misread), single) for blob in near)
                 and sum(len(_within(blob, misread)) for blob in near + stop) == len(misread)):
@@ -632,6 +642,8 @@ def _suspicious(word):
     text = word.text
     if PICTURE.fullmatch(text) or STRAY.fullmatch(text) or KEY.fullmatch(text.strip('.,:;•*[]{}|')) or COUNTED.fullmatch(text):
         return True
+    if re.fullmatch('[a-z\u00c0-\u024f]{2}', text) and text not in SHORT_WORDS:
+        return True  # "ts", "co": eyes and hearts look like that to a reader.
     if re.search(r'[()\[\]{}|]', text) and len(re.sub(r'\W', '', text)) <= 2 and not re.fullmatch(r'\(.+\)', text):
         return True  # The side of a key's frame, read as a bracket.
     if len(text) > 5 or ORDINARY.fullmatch(text) or is_arabic(text):

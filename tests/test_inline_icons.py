@@ -219,6 +219,15 @@ def test_a_printed_letter_after_press_stays_a_letter(family, size):
             assert find_icons(image, [block], moving)[0] is block
 
 
+def test_a_coloured_percent_sign_is_not_a_picture():
+    image, block, _ = picture(['GPU 99 % 81 MHz for the game'], size=20)
+    x = [block.rect.x + round(part * block.rect.w) for part in block.words[2][1:]]
+    area = image[:, x[0] - 1:x[1] + 1]
+    area[...] = np.where(area > 90, np.uint8([90, 230, 70] + [255] * (area.shape[2] - 3)), area)
+    for moving in (False, True):
+        assert find_icons(image, [block], moving)[0] is block
+
+
 @pytest.mark.parametrize('size', [14, 16, 18])
 def test_the_word_a_beside_low_words_stays_a_word(size):
     for family in ('Franklin Gothic Medium', 'Segoe UI Black'):
