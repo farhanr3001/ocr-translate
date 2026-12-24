@@ -162,8 +162,8 @@ def _cut(image, x0, y0, x1, y1):
 
 def _measure(image, words):
     """Capital height, baseline and contrast of the row's ordinary words."""
-    tops, bases, contrasts, tints = [], [], [], []
-    for word in words[:6]:
+    tops, lower, bases, contrasts, tints = [], [], [], [], []
+    for word in words[:4]:
         r = word.rect
         spare = max(3, round(r.h * .3))
         region, _, y0 = _cut(image, r.x, r.y - spare, r.right, r.bottom + spare)
@@ -179,20 +179,24 @@ def _measure(image, words):
         if not rows:
             continue
         contrasts.append(contrast)
-        tints.append(_chroma(region, apart > contrast * .7))
+        if not tints:
+            tints.append(_chroma(region, apart > contrast * .7))
         if is_arabic(word.text):
             # Arabic has no capitals: most of the word's own height stands for one.
             tops.append(y0 + min(a for a, _ in rows)); bases.append(y0 + max(b for _, b in rows))
             continue
         if re.search('[A-Z0-9bdfhkl]', word.text):
             tops.append(y0 + min(a for a, _ in rows))
+        elif re.search('[ijt]', word.text):
+            lower.append(y0 + min(a for a, _ in rows))  # Nearly as high.
         if not re.search('[gjpqyQ,;@()]', word.text):
             bases.append(y0 + max(b for _, b in rows))
+    tops = tops or lower
     if not tops or not bases:
         return None
     # A word whose ascender was missed reports a top too low, never one too high.
     kind = _Type(int(sorted(tops)[len(tops) // 4]), round(float(np.median(bases))), float(np.median(contrasts)),
-                 float(np.median(tints)) > 45)
+                 tints[0] > 45)
     return kind if kind.cap >= 7 else None
 
 
@@ -248,7 +252,7 @@ def _blobs(image, kind, left, right, most_uneven=1.0):
         own = np.isin(labels[y:y + h, x:x + w], [p[4] for p in group])
         blobs.append(_Blob(Rect(x0 + x, y0 + y, w, h), max(p[2] * p[3] for p in group) / (w * h), own,
                            apart[y:y + h, x:x + w], limit,
-                           not kind.tinted and uneven < kind.contrast * .1 and _chroma(region[y:y + h, x:x + w], own) > 70))
+                           not kind.tinted and h >= cap * .8 and uneven < kind.contrast * .1 and _chroma(region[y:y + h, x:x + w], own) > 70))
 
     def continues(blob, gap):
         return gap <= max(2, cap * .18) and blob.rect.h < cap * 1.18
@@ -411,12 +415,12 @@ def _after(image, kind, words, last, moving):
                 return None  # Grows out of the word: a selection or a highlight.
             near.append(blob)
             edge = blob.rect.right
-        stop = None
+        stop = []
         if len(near) > 1 and max(near[-1].rect.w, near[-1].rect.h) < cap * .4 and abs(near[-1].rect.bottom - kind.base) < cap * .2:
-            stop = near.pop().rect
+            stop = [near.pop()]
         if (near and all(_pictorial(blob, kind, _within(blob, misread)) for blob in near)
-                and sum(len(_within(blob, misread)) for blob in near) == len(misread)):
-            return start + 1, near, stop
+                and sum(len(_within(blob, misread)) for blob in near + stop) == len(misread)):
+            return start + 1, near, stop[0].rect if stop else None
     return None
 
 
@@ -443,7 +447,7 @@ def _before(image, kind, words, first):
     return None
 
 
-def _wrapped(lines, word):
+def _wrapped(lines, rows, word):
     """Whether a row that begins with room for a picture before this word goes
     on with the sentence above it.
 
@@ -452,7 +456,7 @@ def _wrapped(lines, word):
     if not word.text[:1].islower():
         return False
     r = word.rect
-    for row in _rows(lines):  # (A row with an icon may still be in two pieces.)
+    for row in rows:  # (A row with an icon may still be in two pieces.)
         first, last = lines[row[0]], lines[row[-1]]
         height = min(first.rect.h, last.rect.h)
         if (0 <= r.y - first.rect.y - .6 * height < 2.2 * r.h and .5 * r.h < r.x - first.rect.x < 4 * r.h
@@ -555,9 +559,10 @@ def find_icons(image, lines, moving=False):
     where a picture was all that kept them apart.
     """
     changes = []  # (line indexes, the line that replaces them)
-    for row in _rows(lines):
+    rows = _rows(lines)
+    for row in rows:
         words = _unglued(image, [word for index in row for word in _located(lines[index], index) or ()])
-        changes += _row_icons(image, lines, words, moving) if words else []
+        changes += _row_icons(image, lines, rows, words, moving) if words else []
     if not changes:
         return lines
     first = {min(used): block for used, block in changes}
@@ -565,26 +570,32 @@ def find_icons(image, lines, moving=False):
     return [first.get(index, line) for index, line in enumerate(lines) if index in first or index not in gone]
 
 
-def _row_icons(image, lines, words, moving):
+def _row_icons(image, lines, rows, words, moving):
     """[(line indexes, new line)] for the sentences with icons on one row."""
     height = float(np.median([word.rect.h for word in words]))
     lower = sum(word.text.islower() for word in words) >= .5 * len(words)
     # Half-read key names are words, too: "press AT to jump", "Press Es and".
     solid = [i for i, word in enumerate(words) if not _suspicious(word)
              and not (lower and re.fullmatch('[A-Z][A-Z0-9]{1,4}', word.text))
-             and not (i and len(word.text) <= 4 and BUTTON_VERB.fullmatch(words[i - 1].text)
+             and not (i and len(word.text) <= 4 and re.search(r'\w', word.text) and BUTTON_VERB.fullmatch(words[i - 1].text)
                       and word.text.casefold() not in SENTENCE_WORDS)]
     if not solid:
         return []
 
     def gap(a, b):
         return words[b].rect.x - words[a].rect.right
-    spans = [(a, b) for a, b in zip(solid, solid[1:]) if b - a > 1 or gap(a, b) > .7 * height]
-    if moving and not spans and solid[-1] == len(words) - 1 and not _wrapped(lines, words[solid[0]]):
+    # Room for a picture besides the spaces around it. Some type has wide spaces.
+    usual = sorted(gap(i, i + 1) for i in range(len(words) - 1))[(len(words) - 1) // 3] if len(words) > 3 else 0
+    wide = max(.7 * height, usual + .45 * height)
+    spans = [(a, b) for a, b in zip(solid, solid[1:]) if b - a > 1 or gap(a, b) > wide]
+    if moving and not spans and solid[-1] == len(words) - 1 and not _wrapped(lines, rows, words[solid[0]]):
         return []
     places, kind = {}, None  # places: word index -> (first word after them, icons)
     while spans:
         a, b = spans.pop()
+        if b - a == 2 and usual and words[a + 1].text in 'aI' and gap(a, b) < 2 * usual + .55 * height:
+            solid = sorted(solid + [a + 1])
+            continue  # The most common words of all, with too little room for a picture.
         kind = kind or _measure(image, sorted((words[i] for i in solid), key=lambda w: abs(w.rect.x - words[a].rect.right)))
         if kind is None:
             return []
@@ -595,7 +606,7 @@ def _row_icons(image, lines, words, moving):
             # Real letters after all. A picture may still stand beside them.
             solid = sorted(solid + letters)
             stops = [a, *letters, b]
-            spans += [(i, j) for i, j in zip(stops, stops[1:]) if j - i > 1 or gap(i, j) > .7 * height]
+            spans += [(i, j) for i, j in zip(stops, stops[1:]) if j - i > 1 or gap(i, j) > wide]
     chains = [[solid[0]]]
     for a, b in zip(solid, solid[1:]):
         # Windows OCR starts a new line at a change of colour, too.
@@ -614,7 +625,7 @@ def _row_icons(image, lines, words, moving):
             ending = kind and _after(image, kind, words, chain[-1], moving)
             if ending:
                 inner[ending[0] - 1], stop = (len(words), ending[1]), ending[2]
-        if chain[0] == solid[0] and _wrapped(lines, words[chain[0]]):
+        if chain[0] == solid[0] and _wrapped(lines, rows, words[chain[0]]):
             kind = kind or _measure(image, texts)
             start = kind and _before(image, kind, words, chain[0])
             if start:

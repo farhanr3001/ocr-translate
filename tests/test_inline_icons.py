@@ -134,6 +134,63 @@ def test_letters_numbers_and_gaps_are_never_taken_for_pictures(how):
     assert find_icons(image, [wide])[0] is wide  # An unread word is not a picture.
 
 
+def paragraph(*rows, **how):
+    """(image, recognized lines) of rows below each other, 34 pixels apart."""
+    images, lines = [], []
+    for index, row in enumerate(rows):
+        image, line, _ = picture(row, **how)
+        images.append(image[30:64])
+        line.rect = Rect(line.rect.x, line.rect.y - 30 + 34 * index, line.rect.w, line.rect.h)
+        lines.append(line)
+    edge = np.full_like(images[0][:20], images[0][0, 0])
+    for line in lines:
+        line.rect = Rect(line.rect.x, line.rect.y + 20, line.rect.w, line.rect.h)
+    return np.vstack([edge, *images, edge]), lines
+
+
+@pytest.mark.parametrize('moving', [False, True])
+def test_a_picture_that_begins_a_wrapped_row_goes_with_its_sentence(moving):
+    image, lines = paragraph(['Press', ('key:F2',), 'to aim at the old chimney. Then press'], [('pad',), 'to clean it.'])
+    first, second = find_icons(image, lines, moving)
+    assert len(first.icons) == 1 and mark(second.text, second.icons) == f'{MARKS[0]} to clean it.'
+    # Before a label or a new sentence it keeps its place on the screen instead.
+    image, lines = paragraph(['Everything is ready now.'], [('pad',), 'Continue with the game'])
+    assert find_icons(image, lines, moving)[1] is lines[1]
+
+
+def test_a_picture_before_the_full_stop_keeps_its_place():
+    image, block, icons = picture(['You can equip them by holding', ('key:F2',), '.'])
+    for read in (block.words, block.words[:-1]):  # With and without the full stop read.
+        line = TextBlock(' '.join(word for word, _, _ in read), block.rect)
+        whole = Rect(block.rect.x, block.rect.y, round(block.rect.w * read[-1][2]), block.rect.h)
+        line.rect, line.words = whole, tuple((w, a / read[-1][2], b / read[-1][2]) for w, a, b in read)
+        found_line, = find_icons(image, [line])
+        assert mark(found_line.text, found_line.icons) == f'You can equip them by holding {MARKS[0]}.'
+
+
+@pytest.mark.parametrize('glued, kept', [(('PressCTR', 'to'), 'Press'), (('pressr', 'to'), 'press')])
+def test_half_read_key_names_glued_to_a_word_are_the_key(glued, kept):
+    image, block, icons = picture([kept, ('key:CTRL',), 'to aim at your target'])
+    words = list(block.words)
+    words[0] = (glued[0], 0.0, (icons[0].right - block.rect.x) / block.rect.w)
+    block.words, block.text = tuple(words), ' '.join(word for word, _, _ in words)
+    line, = find_icons(image, [block], True)
+    assert mark(line.text, line.icons) == f'{kept} {MARKS[0]} to aim at your target'
+    image, block, _ = picture(['Thursday', 'PlayStation5', 'and YouTubeTV', ('key:CTRL',), 'for you'])
+    line, = find_icons(image, [block], True)
+    assert line.text == 'Thursday PlayStation5 and YouTubeTV for you'  # Only looked at, never taken apart.
+
+
+def test_a_lone_key_name_is_not_a_word_to_translate():
+    from arabic_lens.config import Settings
+    from arabic_lens.text import TextFilterService
+    judge = TextFilterService(Settings())
+    for text in ('CTRL', 'Esc', '[ALT]', 'F2', 'LMB'):
+        assert judge.reason(TextBlock(text, Rect(0, 0, 40, 20)), manual=True), text
+    for text in ('Control', 'Escape the cave', 'Shift', 'Alt text'):
+        assert judge.reason(TextBlock(text, Rect(0, 0, 40, 20)), manual=True) != 'key name', text
+
+
 def test_lines_without_word_positions_or_icons_are_the_same_objects():
     image, block, _ = picture(['Press the button to open the door'])
     bare = TextBlock('Press the button', block.rect)
@@ -237,6 +294,17 @@ def test_the_picture_is_drawn_inside_the_arabic_line_at_the_size_of_the_type():
     middle, first, last = where.values()
     assert last < middle < first  # Right to left, with the words.
     assert MARKS[0] not in surface(f'اضغط {MARKS[0]}', ()).document.toPlainText()
+
+
+@pytest.mark.parametrize('pitch', [0, 27])
+def test_a_row_with_an_icon_has_the_type_size_of_its_neighbours(pitch):
+    app = QApplication.instance() or QApplication([])
+    sizes = []
+    for height, icons in ((18, ()), (15, (icon(4, size=1.7),))):  # No letter below the line in the second row.
+        view = surface(f'اضغط {MARKS[0] if icons else ""} لفتح الخريطة', icons)
+        view.fit_to_source(Rect(40, 100, 300, height), max_extra=60, line_height=18, line_pitch=pitch)
+        sizes.append((view.document.defaultFont().pixelSize(), view.document.size().height()))
+    assert sizes[0] == sizes[1]
 
 
 def test_text_without_icons_is_laid_out_exactly_as_before():
