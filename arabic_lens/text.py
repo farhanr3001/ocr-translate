@@ -80,6 +80,8 @@ class TextFilterService:
         words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text)
         if re.fullmatch(r'\s*\d[\d.,]*\s*[kmb]\s*',text,re.IGNORECASE):
             return 'numeric value'
+        if re.fullmatch(r'(?:[lLIi1zg68sS]|LO)[oO0]{1,2}|[oO]{2,4}', re.sub(r'[\s.,\-–|]', '', text)) and not re.fullmatch(r'\W*Zoo\W*|\W*[Ss]o\W*|\W*[Ll]o\W*', text):
+            return 'numeric value'  # "600", "200" on a scale or gauge read as "goo", "zoo".
         if len(words) == 1 and len(words[0]) == 1 and words[0].casefold() not in ('a','i'):
             return 'single glyph / icon'
         if any(len(w) > 32 for w in words):
@@ -227,7 +229,7 @@ def group_lines(lines, area_width=None):
                 continue
             if line.container != block.container:
                 continue
-            if block.text.isupper() and len(block.text.split()) <= 3 and not line.text.isupper():
+            if block.text.isupper() and len(block.text.split()) <= 6 and not line.text.isupper():
                 continue  # Separate compact headings/nameplates from dialogue.
             a, b = block.rect, line.rect
             previous_height = getattr(block, '_line_height', a.h)

@@ -16,6 +16,8 @@ import numpy as np
 
 from .anchors import VisualAnchors
 from .models import Rect, TextBlock
+from .readings import (Votes, background_moves, believable, ink_of, ink_remains, numbers, quality, refine_ink,
+                       same_line_reread, words_remain, worse_reread)
 from .text import normalize, plausible_word
 
 ENDS_PHRASE = re.compile(r'[.!?:;…"”\')\]]$')
@@ -100,6 +102,13 @@ class Segment:
     pixels: np.ndarray | None = None
     shown_key: str = ''
     shown_source: str = ''
+    shown_arabic: str = ''
+    votes: Votes | None = None  # Readings since the scenery behind it began moving.
+    misses: int = 0  # Consecutive reads that did not find these words.
+    doubted: str = ''  # A changed number seen once over moving scenery.
+    heard: dict = field(default_factory=dict)  # wording -> (first read, last read, times)
+    grown: float = float('-inf')  # When the wording last got longer (typing).
+    ink: tuple | None = None  # (rect, strokes common to every read of these words)
     pending_key: str = ''
     seen_below: bool = False  # A read showed the area beneath its last line.
     task: object = None
@@ -110,6 +119,40 @@ class Segment:
     @property
     def text(self):
         return self.block.text
+
+    def remains(self, image):
+        """Whether these words are still drawn here, whatever moved behind them."""
+        if words_remain(self.pixels, _gray(crop(image, self.rect)), self.line_height):
+            return True
+        return self.ink is not None and ink_remains(self.ink[1], _gray(crop(image, self.ink[0])), self.line_height)
+
+    def remember_ink(self, image, same_words):
+        """Keep only the strokes present in every look at the same words."""
+        if same_words and self.ink is not None and abs(self.ink[0].x - self.rect.x) <= 3 and abs(self.ink[0].y - self.rect.y) <= 3:
+            refined = refine_ink(self.ink[1], _gray(crop(image, self.ink[0])))
+            if refined is not None:
+                self.ink = (self.ink[0], refined)
+                return
+        ink = ink_of(self.pixels, self.line_height)
+        self.ink = (self.rect, ink) if ink is not None else None
+
+    def hear(self, key, now):
+        first, _, times = self.heard.get(key, (now, now, 0))
+        self.heard[key] = (first, now, times + 1)
+        if len(self.heard) > 12:
+            self.heard.pop(min((k for k in self.heard if k != key), key=lambda k: self.heard[k][1]))
+
+    def agreed(self, now):
+        """Whether separate recent reads returned exactly these words.
+
+        Two reads that agree prove both the wording and that it is still on
+        screen, which makes the settling delay and a third read redundant. A
+        line that recently grew is being typed and keeps its delay.
+        """
+        first, last, times = self.heard.get(self.key, (now, now, 0))
+        complete = len(self.key.split()) >= 3 or bool(ENDS_PHRASE.search(self.text.strip()))
+        return (times >= 2 and last - first >= (.05 if complete else .18) and now - last <= .3
+                and now - self.grown >= 1.0)
 
 
 def settle_delay(text, base=.35):
@@ -268,11 +311,32 @@ class TextScene:
                 shift = abs(segment.rect.x - block.rect.x) > 2 or abs(segment.rect.y - block.rect.y) > 2
                 if shift and key == segment.key:
                     moved.append(segment_id)
-            if key != segment.key:
+            if (key != segment.key and segment.misses < 2 and believable(segment.text)
+                    and quality(block.text) < quality(segment.text) - .35 and segment.remains(image)
+                    and background_moves(segment.pixels, _gray(crop(image, segment.rect)), segment.line_height)):
+                segment.misses += 1
+                continue  # Scenery garbled this look; the letters themselves are intact.
+            segment.misses = 0
+            before = segment.key
+            segment.hear(key, now)
+            if self._vote(segment, block, key, image):
+                block = segment.votes.block(segment.votes.winner(segment.key))
+                key = normalize(block.text)
+                if key != segment.key:
+                    # A better reading of the same words. They have been on
+                    # screen all along: do not restart the settling clock.
+                    segment.key = key
+                    updated.append(segment_id)
+                block = self._placed(block, blocks[index])
+            elif key != segment.key:
                 if not text_related(segment.key, key):
                     replaced.append(segment_id)
+                    segment.heard = {key: (now, now, 1)}
+                elif len(key) > len(segment.key) and key.startswith(segment.key[:-1]):
+                    segment.grown = now
                 segment.key = key
                 segment.changed = now
+                segment.votes = None
                 updated.append(segment_id)
             segment.block = block
             segment.rect = block.rect
@@ -282,10 +346,15 @@ class TextScene:
             segment.pixels = _gray(crop(image, block.rect))
             if segment.pixels is not None:
                 segment.pixels = segment.pixels.copy()
+            segment.remember_ink(image, segment.key == before)
         for segment in candidates:
             if segment.id in matches:
                 continue
-            absorbed = any(segment.rect.overlap(blocks[i].rect) >= .3 for i in range(len(blocks)))
+            absorbed = any(segment.rect.overlap(block.rect) >= .3 or (
+                # The same words with slightly different bounds this time.
+                abs(segment.rect.y - block.rect.y) <= segment.line_height * 1.5
+                and segment.rect.x < block.rect.right and block.rect.x < segment.rect.right
+                and text_related(segment.key, normalize(block.text))) for block in blocks)
             if not absorbed:
                 covered = sum(segment.rect.intersect(p).w * segment.rect.intersect(p).h for p in protected)
                 if covered >= segment.rect.w * segment.rect.h * .5:
@@ -294,6 +363,9 @@ class TextScene:
                 if (segment.pixels is not None and current is not None and not blank(current)
                         and VisualAnchors.identical(current, segment.pixels)):
                     continue  # OCR missed unchanged pixels this pass.
+                segment.misses += 1
+                if segment.misses <= 3 and believable(segment.text) and segment.remains(image):
+                    continue  # The letters are still there; the scenery confused OCR.
             removed.append(segment.id)
             del self.segments[segment.id]
         for index, block in enumerate(blocks):
@@ -303,9 +375,48 @@ class TextScene:
             segment = Segment(self._new_id(), block, block.rect, normalize(block.text), now, now,
                 first_line_height(block), pixels.copy() if pixels is not None else None,
                 seen_below=self._seen_below(block, areas))
+            segment.hear(segment.key, now)
+            segment.remember_ink(image, False)
             self.segments[segment.id] = segment
             added.append(segment.id)
         return added, updated, moved, removed, replaced
+
+    @staticmethod
+    def _placed(chosen, latest):
+        """The chosen reading's words at the place the line was just seen."""
+        if chosen is latest:
+            return latest
+        result = TextBlock(chosen.text, latest.rect, latest.confidence, latest.standalone, latest.container)
+        for attribute in ('_last_line', '_lines', '_offset'):
+            if hasattr(latest, attribute):
+                setattr(result, attribute, getattr(latest, attribute))
+        return result
+
+    @staticmethod
+    def _vote(segment, block, key, image):
+        """Whether this read is another look at unchanged words over moving
+        scenery; if so it is recorded as a vote instead of taken as an edit."""
+        current = _gray(crop(image, segment.rect))
+        if not worse_reread(segment.text, block.text, segment.key, key) and (
+                segment.pixels is None or current is None
+                or not background_moves(segment.pixels, current, segment.line_height) or not segment.remains(image)):
+            return False
+        if key != segment.key and not same_line_reread(segment.key, key):
+            # A new number must be read twice before it replaces the old one.
+            if numbers(key) != numbers(segment.key) and same_line_reread(
+                    re.sub(r'\d', '0', segment.key), re.sub(r'\d', '0', key)) and segment.doubted != key:
+                segment.doubted = key
+                if segment.votes is None:
+                    segment.votes = Votes()
+                    segment.votes.add(segment.key, segment.block)
+                return True
+            return False
+        if segment.votes is None:
+            segment.votes = Votes()
+            segment.votes.add(segment.key, segment.block)
+        segment.doubted = ''
+        segment.votes.add(key, block)
+        return True
 
     def due(self, now, base=.35, limit=None, image=None):
         """Segments whose settled words have no translation shown or pending.
@@ -318,9 +429,14 @@ class TextScene:
         for segment in self.segments.values():
             if not segment.key or segment.key == segment.shown_key or segment.key == segment.pending_key:
                 continue
+            if segment.agreed(now) and now >= segment.retry_after:
+                ready.append(segment)
+                continue
             if image is not None and segment.pixels is not None:
                 current = _gray(crop(image, segment.rect))
-                if current is None or not VisualAnchors.identical(current, segment.pixels):
+                if current is None or not (VisualAnchors.identical(current, segment.pixels)
+                        or (believable(segment.text) and background_moves(segment.pixels, current, segment.line_height)
+                            and segment.remains(image))):
                     found = locate(segment, image)
                     if found is None:
                         continue  # Being typed/edited: wait for the next read.

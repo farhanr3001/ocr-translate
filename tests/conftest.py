@@ -49,7 +49,9 @@ def watch_engine():
             diagnostics=SimpleNamespace(emit=lambda *args: None),
             progress=SimpleNamespace(emit=lambda *args: None), events=events)
         for name in ('_masked', '_follow_scene', '_read_scene', '_verify_read', '_schedule_scene',
-                     '_retire_segment', '_cancel_segment', '_translate_segment', '_scan_ocr_zone'):
-            setattr(fake, name, types.MethodType(getattr(Engine, name), fake))
+                     '_retire_segment', '_cancel_segment', '_translate_segment', '_scan_ocr_zone', '_watch_text_changed'):
+            method = getattr(Engine, name)
+            static = isinstance(Engine.__dict__[name], staticmethod)
+            setattr(fake, name, method if static else types.MethodType(method, fake))
         return fake, ocr
     return build
