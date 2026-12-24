@@ -33,6 +33,18 @@ def affinity(hwnd, value=0x11):
     return ok, 0 if ok else C.get_last_error()
 
 
+def reveal(hwnd):
+    """Undo exclusion. Older builds refuse that on a layered window as well."""
+    direct = affinity(hwnd, 0)
+    if direct[0]:
+        return 'direct'
+    style = user32.GetWindowLongW(hwnd, -20)
+    user32.SetWindowLongW(hwnd, -20, style & ~LAYERED)
+    aside = affinity(hwnd, 0)
+    user32.SetWindowLongW(hwnd, -20, style)
+    return f'direct err{direct[1]}, layered aside {aside}'
+
+
 def raw(ex, attributes=False, later=0):
     hwnd = user32.CreateWindowExW(ex | TOOL | NOACT | TOP, 'STATIC', '', 0x80000000, 50, 50, 80, 40, None, None, None, None)
     if attributes:
@@ -82,13 +94,13 @@ def overlay_row(name, during, after_paint=None):
     if after_paint:
         log.append(after_paint(window)); pump(.3)
     first = covered()
-    user32.SetWindowDisplayAffinity(hwnd, 0); pump(.4)
+    undone = reveal(hwnd); pump(.4)
     cleared = covered()
-    window.update(); pump(.4)
+    window.repaint(); pump(.4)
     repainted = covered()
     style = user32.GetWindowLongW(hwnd, -20)
     manager.clear(immediate=True); pump(.2)
-    return f'{name}: calls={log} capture={first} cleared={cleared} repainted={repainted} style={style & 0xffffffff:#x}'
+    return f'{name}: calls={log} position={window.appearance.position} capture={first} undo=[{undone}] cleared={cleared} repainted={repainted} style={style & 0xffffffff:#x}'
 
 
 def none(widget):
@@ -103,9 +115,14 @@ def first(widget):
     return exclude_capture(widget), 0
 
 
+def faded(widget):
+    widget.appearance.fade_ms = 180
+    return exclude_capture(widget), 0
+
+
 rows = [f'raw: plain={raw(0)} layered={raw(LAYERED)} layered+attr={raw(LAYERED, True)} '
         f'layered+click={raw(LAYERED | CLICK)} plain-then-layered={raw(0, later=LAYERED | CLICK)}',
-        overlay_row('control', none), overlay_row('naive', naive), overlay_row('exclude-first', first),
+        overlay_row('control', none), overlay_row('naive', naive), overlay_row('exclude-first', first), overlay_row('exclude-first-faded', faded),
         overlay_row('after-paint', none, naive)]
 for row in rows:
     line = f'build {sys.getwindowsversion().build} {row}'

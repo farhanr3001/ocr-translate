@@ -4,7 +4,6 @@ Runs on real windows. `.github/workflows/windows-compat.yml` also runs it on
 Windows Server 2022 (build 20348), whose Windows refuses the naive call with
 error 8 exactly like the Windows 11 build 22000 laptop.
 """
-import ctypes
 from ctypes import wintypes
 import os
 import sys
@@ -17,8 +16,8 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from arabic_lens.config import Settings
 from arabic_lens.models import Rect, Translation
-from arabic_lens.overlay import OverlayManager, TranslationOverlay, logical_to_physical
-from arabic_lens.windows import CaptureService, user32
+from arabic_lens.overlay import OverlayManager, logical_to_physical
+from arabic_lens.windows import CaptureService, WS_EX_LAYERED, user32
 
 GREEN = np.array([0x5a, 0x8f, 0x3c])  # BGR of the backdrop
 
@@ -64,17 +63,6 @@ def test_replace_overlay_is_excluded_click_through_and_in_place():
             return float((np.abs(pixels - GREEN) > 6).any(axis=2).mean())
 
         assert foreign() == 0, 'The backdrop itself is not visible to capture here'
-        # The naive order, for the record: what older builds refuse.
-        probe = TranslationOverlay(settings.overlay, 'x')
-        hwnd = int(probe.winId())
-        user32.SetWindowDisplayAffinity(hwnd, 0)
-        ctypes.set_last_error(0)
-        naive = bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))
-        note(f'layered-first order accepted={naive} error={0 if naive else ctypes.get_last_error()}; '
-             f'exclude-first order accepted={probe.capture_excluded}')
-        assert probe.capture_excluded
-        probe.close(); probe.deleteLater()
-
         manager.show(Translation('t', 'You need to find the key before sunset.',
                                  '\u0639\u0644\u064a\u0643 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u0627\u0644\u0645\u0641\u062a\u0627\u062d.', source, line_height=24))
         pump(qt, .6)
@@ -87,7 +75,14 @@ def test_replace_overlay_is_excluded_click_through_and_in_place():
         centre = logical_to_physical(back.screen(), box)
         beneath = user32.WindowFromPoint(wintypes.POINT(centre.x + centre.w // 2, centre.y + centre.h // 2))
         click_through = int(beneath or 0) == int(back.winId())
-        user32.SetWindowDisplayAffinity(int(overlay.winId()), 0)
+        # Undo exclusion to see the overlay in a capture. Older builds refuse
+        # that too while the window is layered.
+        hwnd = int(overlay.winId())
+        style = user32.GetWindowLongW(hwnd, -20)
+        user32.SetWindowLongW(hwnd, -20, style & ~WS_EX_LAYERED)
+        assert user32.SetWindowDisplayAffinity(hwnd, 0)
+        user32.SetWindowLongW(hwnd, -20, style)
+        overlay.repaint()
         pump(qt, .5)
         shown = foreign()
         note(f'overlay in capture while excluded={hidden:.3f}, while not excluded={shown:.3f}, click-through={click_through}')
