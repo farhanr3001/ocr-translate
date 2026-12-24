@@ -10,6 +10,7 @@ on:
       - arabic_lens/version.py
       - tests/test_capture_exclusion_order.py
       - tools/overlay_exclusion_probe.py
+      - tools/fullscreen_check.py
       - .github/workflows/windows-compat.yml
 permissions:
   contents: read
@@ -32,6 +33,11 @@ jobs:
         env:
           PYTHONPATH: .
       - run: python -m pytest -q -s --disable-warnings tests/test_capture_exclusion_order.py
+      - name: Full-screen moving picture
+        shell: pwsh
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host $_ }
+          python tools/fullscreen_check.py (Join-Path $env:RUNNER_TEMP 'full')
   packaged:
     # The packaged application itself: its reader, translator and overlay on a
     # real desktop of each Windows build.
