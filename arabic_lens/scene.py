@@ -314,6 +314,11 @@ class TextScene:
         for segment_id, index in matches.items():
             segment, block = self.segments[segment_id], blocks[index]
             key = normalize(block.text)
+            if segment.rect != block.rect and key == segment.key and self._unmoved(segment, block, image):
+                # The reader's box differs by a few pixels from look to look;
+                # the letters did not move, so neither may the overlay.
+                block = blocks[index] = self._placed(block, TextBlock(
+                    block.text, segment.rect, block.confidence, block.standalone, block.container))
             if segment.rect != block.rect:
                 shift = abs(segment.rect.x - block.rect.x) > 2 or abs(segment.rect.y - block.rect.y) > 2
                 if shift and key == segment.key:
@@ -387,6 +392,16 @@ class TextScene:
             self.segments[segment.id] = segment
             added.append(segment.id)
         return added, updated, moved, removed, replaced
+
+    @staticmethod
+    def _unmoved(segment, block, image):
+        a, b, slack = segment.rect, block.rect, max(4, segment.line_height * .6)
+        if max(abs(a.x - b.x), abs(a.y - b.y), abs(a.right - b.right), abs(a.bottom - b.bottom)) > slack:
+            return False
+        current = _gray(crop(image, a))
+        return (current is not None and segment.pixels is not None and not blank(current)
+                and (np.array_equal(current, segment.pixels) or VisualAnchors.identical(current, segment.pixels)
+                     or segment.remains(image)))
 
     @staticmethod
     def _placed(chosen, latest):

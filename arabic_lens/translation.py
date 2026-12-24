@@ -5,7 +5,7 @@ from typing import Protocol
 from urllib.parse import urlparse
 import httpx
 from .config import protect_secret
-from .languages import is_arabic, label, letters_of, other, source_of
+from .languages import arabic_label, is_arabic, label, letters_of, other, plain_instruction, source_of
 
 
 class TranslationError(Exception):
@@ -177,16 +177,24 @@ class TranslationService:
                  'API':'واجهة برمجة التطبيقات', 'FPS':'إطارات في الثانية'}
         if text.strip() in terms:
             return terms[text.strip()]
+        known = arabic_label(text)
+        if known:
+            return known
         from .chat import split_speaker, prepare_chat, has_translatable_words
         # Chat/dialogue speaker ("Aya: ", "23:33 MrMoonie: ") stays verbatim.
         speaker, text = split_speaker(text)
+        role = None if speaker else re.match(r"([A-Z][A-Z' ]{2,24}):\s+(?=(?:\S+\s+){2}\S)", text)
+        if role:
+            # "HANDLER: ..." came out differently, or not at all, line by line.
+            text = text[role.end():]
+            speaker = (await self._fragment(role.group(1).capitalize())).strip('.:• ') + ': '
         prefix = re.match(r'^(\s*(?:[•●▪·*\-–]\s*|\d+[.)]\s+))', text)
         bullet = speaker + (prefix.group() if prefix else '')
         body = text[len(prefix.group()) if prefix else 0:]
         body, keep = prepare_chat(body, chat=bool(speaker))
         if not has_translatable_words(body):
             return bullet + body  # Only emotes/acronyms/links: nothing to translate.
-        translated = clean_translation(await self._provider_translate(body, keep))
+        translated = clean_translation(await self._provider_translate(plain_instruction(body), keep))
         restored = restore_values(body, translated)
         if restored is not None:
             return bullet + restored

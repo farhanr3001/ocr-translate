@@ -138,8 +138,8 @@ def test_translation_parallelism_dedup_failure_and_lock_cleanup(tmp_path):
                 return 'ترجمة'
         provider=Provider();store=TranslationStore(tmp_path/'cache.db',Settings())
         service=TranslationService(provider,store)
-        results=await asyncio.gather(*(service.translate(t) for t in ['Home','Home','Explore','Broken']),return_exceptions=True)
-        assert provider.calls.count('Home')==1 and provider.peak>1
+        results=await asyncio.gather(*(service.translate(t) for t in ['Garden','Garden','Explore','Broken']),return_exceptions=True)
+        assert provider.calls.count('Garden')==1 and provider.peak>1
         assert results[0][0]=='ترجمة' and results[1][1]
         assert isinstance(results[-1],TranslationError) and not service.locks
         store.close()

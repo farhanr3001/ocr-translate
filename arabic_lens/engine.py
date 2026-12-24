@@ -1059,7 +1059,11 @@ class Engine(QObject):
                 rect = Rect(bounds.x + segment.rect.x, bounds.y + segment.rect.y, segment.rect.w, segment.rect.h)
                 anchor = self.anchors.items.get(segment_id)
                 if anchor:
+                    # Its sample must come from the same place, or the next
+                    # look finds the old sample and moves the overlay back.
                     anchor.rect = rect
+                    if segment.pixels is not None and segment.pixels.size:
+                        anchor.pixels = segment.pixels
                 self.source_moved.emit(segment_id, rect)
         if self.settings.show_translation_boxes:
             source_window = window_identity(hwnd) if hwnd else None

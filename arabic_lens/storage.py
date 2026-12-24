@@ -36,7 +36,7 @@ class TranslationStore:
     def namespace(self):
         if self.settings.provider == 'Built-in offline':
             from .offline import MODEL_IDS
-            return MODEL_IDS[source_of(self.settings)]
+            return MODEL_IDS[source_of(self.settings)] + '/sentences'  # Earlier results may lack a sentence.
         details = (self.settings.provider, self.settings.endpoint, self.settings.model, self.settings.azure_region)
         if source_of(self.settings) == 'ar':
             details += ('ar',)

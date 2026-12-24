@@ -5,7 +5,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from .languages import letters_of, other, source_of
+from .languages import letters_of, other, sentences, source_of
 from .translation import TranslationError
 from .text import clean_translation, protected_acronyms, clean_source_text
 
@@ -141,6 +141,17 @@ class OfflineTranslationProvider:
                     else: future.set_result(answer)
 
     async def translate(self, text, keep=()):
+        parts = sentences(text)
+        if len(parts) > 1:
+            try:
+                return ' '.join(await asyncio.gather(*(self._one(part,
+                    [token for token in keep if re.search(r'\b' + re.escape(token) + r'\b', part)]) for part in parts)))
+            except TranslationError as exc:
+                if exc.code != 'translation_failed':
+                    raise  # Otherwise one part had nothing to translate ("OK. Bye.").
+        return await self._one(text, keep)
+
+    async def _one(self, text, keep=()):
         cancelled = threading.Event()
         future = asyncio.get_running_loop().create_future()
         self.pending.append((text,future,cancelled,tuple(keep)))

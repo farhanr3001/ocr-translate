@@ -238,9 +238,17 @@ class LatinReader:
                 word.append(glyph)
             elif word:
                 left, right = rect.x + round(word[0][2] * rect.w), rect.x + round(word[-1][3] * rect.w)
-                left, right = max(left, body.x), min(max(right, left + 2), body.right)
                 words.append((''.join(g[0] for g in word), Rect(left, body.y, max(2, right - left), body.h)))
                 word = []
+        # The network marks the middle of a letter, not its edge. The line's
+        # own ink says where the first letter starts and the last one ends.
+        near = .8 * body.h
+        if words and abs(words[0][1].x - body.x) <= near:
+            text, r = words[0]
+            words[0] = text, Rect(body.x, r.y, max(2, r.right - body.x), r.h)
+        if words and abs(words[-1][1].right - body.right) <= near:
+            text, r = words[-1]
+            words[-1] = text, Rect(r.x, r.y, max(2, body.right - r.x), r.h)
         return words, certainty
 
     def lines(self, image, scale=.67):
@@ -475,12 +483,25 @@ def merge_latin(arabic, latin, word_gap=.02):
 
 def tight(image, rect):
     """The letters' own rectangle inside a detected line."""
-    gray = cv2.cvtColor(image[rect.y:rect.bottom, rect.x:rect.right, :3], cv2.COLOR_BGR2GRAY)
+    pixels = image[rect.y:rect.bottom, rect.x:rect.right, :3]
     size = max(5, min(25, rect.h // 2 | 1))
     kernel = np.ones((size, size), np.uint8)
-    hats = np.maximum(cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel), cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel))
-    ink = hats >= max(20.0, float(np.percentile(hats, 97)) * .5)
-    rows, columns = np.flatnonzero(ink.sum(axis=1) >= 2), np.flatnonzero(ink.any(axis=0))
+    # Per colour channel: in gray, a red word beside white ones looks blank.
+    # Letters are either lighter or darker than their surroundings; the other
+    # choice marks the gaps around them, which reach the edge of the rectangle.
+    best = None
+    for shape in (cv2.MORPH_TOPHAT, cv2.MORPH_BLACKHAT):
+        hats = cv2.morphologyEx(pixels, shape, kernel).max(axis=2)
+        marked = hats >= max(20.0, float(np.percentile(hats, 97)) * .5)
+        border = float(np.mean([marked[0].mean(), marked[-1].mean(), marked[:, 0].mean(), marked[:, -1].mean()]))
+        weight = border - float(np.percentile(hats, 97)) / 255 * .5
+        if best is None or weight < best[0]:
+            best = weight, marked
+    ink = best[1]
+    # A ruled line under a heading is ink across the whole row; letters are not.
+    ink[ink.mean(axis=1) >= .85] = False
+    rows = np.flatnonzero(ink.sum(axis=1) >= 2)
+    columns = np.flatnonzero(ink.sum(axis=0) >= 2)
     if rows.size < 4 or columns.size < 4:
         return rect
     return Rect(rect.x + int(columns[0]), rect.y + int(rows[0]), int(columns[-1] - columns[0]) + 1, int(rows[-1] - rows[0]) + 1)

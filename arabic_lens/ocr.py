@@ -3,6 +3,7 @@ import logging
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Protocol
 import cv2
 import numpy as np
@@ -90,7 +91,7 @@ class WindowsOcrProvider:
             except asyncio.CancelledError:
                 operation.cancel()
                 raise
-            lines, clock_lines = self._blocks(image, result.lines, scale)
+            lines, clock_lines = self._blocks(image, level_lines(result, image.shape[1], image.shape[0]), scale)
             from .numeric_ocr import recover_numeric_tails, reread_clock
             from .text import clean_source_text, repair_reading
             for block, tokens, boxes, uncertain in clock_lines:
@@ -198,6 +199,30 @@ class WindowsOcrProvider:
             return (await self.engine.recognize_async(bitmap)).text
         finally:
             bitmap.close()
+
+
+def level_lines(result, width, height):
+    """Windows OCR's lines with word rectangles in the picture we gave it.
+
+    Slanted scenery can make Windows judge the whole picture tilted. It then
+    reads a straightened copy and reports rectangles in that copy: 60 px away
+    from the words near the edge of a full screen. `text_angle` undoes it.
+    """
+    angle = math.radians(getattr(result, 'text_angle', None) or 0)
+    if not angle:
+        return result.lines
+    cos, sin, middle_x, middle_y = math.cos(angle), math.sin(angle), width / 2, height / 2
+    lines = []
+    for line in result.lines:
+        words = []
+        for word in line.words:
+            box = word.bounding_rect
+            x, y = box.x + box.width / 2 - middle_x, box.y + box.height / 2 - middle_y
+            words.append(SimpleNamespace(text=word.text, bounding_rect=SimpleNamespace(
+                x=middle_x + x * cos - y * sin - box.width / 2,
+                y=middle_y + x * sin + y * cos - box.height / 2, width=box.width, height=box.height)))
+        lines.append(SimpleNamespace(text=line.text, words=words))
+    return lines
 
 
 class OcrService:
