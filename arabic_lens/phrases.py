@@ -21,6 +21,7 @@ ACTIONS = {
     'dive': 'للغوص', 'fly': 'للطيران', 'glide': 'للتحليق', 'look around': 'للنظر حولك', 'lean': 'للميل',
     'take cover': 'للاحتماء', 'hide': 'للاختباء', 'sneak': 'للتسلل', 'aim': 'للتصويب', 'aim down sights': 'للتصويب عبر المنظار',
     'shoot': 'لإطلاق النار', 'fire': 'لإطلاق النار', 'reload': 'لإعادة التلقيم', 'attack': 'للهجوم', 'block': 'للصد',
+    'light attack': 'للهجوم الخفيف', 'heavy attack': 'للهجوم القوي', 'kick': 'للركل', 'punch': 'للكم',
     'parry': 'لصد الهجوم', 'counter': 'للهجوم المضاد', 'throw': 'للرمي', 'throw grenade': 'لرمي قنبلة يدوية',
     'throw a grenade': 'لرمي قنبلة يدوية', 'switch weapon': 'لتبديل السلاح', 'switch weapons': 'لتبديل السلاح',
     'change weapon': 'لتبديل السلاح', 'stabilize weapon': 'لتثبيت السلاح', 'steady aim': 'لتثبيت التصويب',
@@ -126,7 +127,7 @@ PRESSED = re.compile(r"\s*([^\[\]()]*[A-Za-z][^\[\]()]*?)\s*(?:[\[(]\s*((?i:hold
 PRESSED_FIRST = re.compile(r"\s*[\[(]\s*((?i:hold|press|tap))\s*[\])]\s*([^\[\]()]*[A-Za-z][^\[\]()]*?)\s*")
 # Actions no one says before "tab", "space" or "enter" in any other sense.
 MOVES = set("""jump, double jump, crouch, go prone, prone, sprint, run, walk, dash, dodge, roll, climb, climb up, vault, swim,
-    dive, glide, sneak, aim, shoot, reload, attack, block, parry, interact, continue, skip, confirm, respawn, ready up,
+    dive, glide, sneak, aim, shoot, reload, attack, block, parry, light attack, heavy attack, kick, punch, interact, continue, skip, confirm, respawn, ready up,
     pause, resume, brake, accelerate, dismount, heal, revive, equip, slide""".replace('\n', ' ').split(','))
 MOVES = {' '.join(move.split()) for move in MOVES}
 MEASURE = re.compile(r'\s*(\d+(?:[.,]\d+)?)\s?((?i:in|ft|lbs?|oz))\.?\s*')
@@ -155,6 +156,7 @@ def control_hint(text):
         way = f'({VERBS[_plain(found.group(1) if first else found.group(2) or found.group(3))]})'
         words, settled, before, behind = control_hint(action) or (action, _named(action), '', '')
         return (words, settled, f'{way} {before}', behind) if first else (words, settled, before, f'{behind} {way}')
+    text = re.sub(r'(?<=[a-z]{3})(?=[B-HJ-Z]\s*$)', ' ', text)  # "KickF"
     if found := HINT.fullmatch(text):
         action, way, key = found.groups()
         settled, sure = _named(action), re.fullmatch(IN_BRACKETS + '|' + SURE_KEY, key)
@@ -192,15 +194,22 @@ def known_phrase(text):
 DAYS = {'mon': 'الاثنين', 'tue': 'الثلاثاء', 'wed': 'الأربعاء', 'thu': 'الخميس', 'fri': 'الجمعة', 'sat': 'السبت', 'sun': 'الأحد'}
 CLOCK = re.compile(r"\s*(?:(?i:day)\s+(\d{1,4})\b[\s,.:|-]*)?"
                    r"(?:((?i:mon|tue|wed|thu|fri|sat|sun))(?i:s?day|nesday|rsday|urday)?\b[\s,.]*(\d{1,2}\b(?!:))?[\s,.|-]*)?"
-                   r"(?:(\d{1,2}:\d{2})(?:\s*([AaPp])\.?[Mm]\b\.?)?)?\s*")
+                   r"(?:(\d{1,2}:\d{2}|\d{3,4}(?=\s*[AaPp][Mm]\b))(?:\s*([AaPp])\.?[Mm]\b\.?)?)?\s*")
+WEEKDAY = re.compile(r'\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\.\s*')  # "Sun." is no star.
 
 
 def clock(text):
     """A game's or desktop's calendar line ("Day 4 Thu 11:51 AM"), or None."""
+    if found := WEEKDAY.fullmatch(text):
+        return DAYS[found.group(1).lower()]
     found = CLOCK.fullmatch(text)
     if not found or sum(part is not None for part in found.groups()) < 2:
         return None  # "Sun" may be the sun, and a bare number needs no words.
     day, week, date, time, half = found.groups()
+    if time and ':' not in time:  # The reader missed the two small dots.
+        if not (1 <= int(time[:-2]) <= 12 and int(time[-2:]) < 60):
+            return None
+        time = f'{time[:-2]}:{time[-2:]}'
     parts = [day and f'اليوم {day}', week and DAYS[week.lower()] + (f' {date}' if date else ''),
              time and time + ({'a': ' صباحًا', 'p': ' مساءً'}[half.lower()] if half else '')]
     return '، '.join(part for part in parts if part)

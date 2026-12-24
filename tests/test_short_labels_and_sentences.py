@@ -76,7 +76,7 @@ def test_ordinary_sentences_are_left_to_the_model(text):
 
 @pytest.mark.parametrize('text, arabic', [
     ('Sprint Left Shift', 'الركض السريع Left Shift'), ('Sprint Left Shit', 'الركض السريع Left Shift'), ('SPRINT LEFT SHIFT', 'الركض السريع LEFT SHIFT'),
-    ('Jump Space', 'القفز Space'), ('Reload [R]', 'إعادة التلقيم [R]'), ('Interact: E', 'التفاعل E'), ('[Space] Jump', '[Space] القفز'),
+    ('Jump Space', 'القفز Space'), ('Reload [R]', 'إعادة التلقيم [R]'), ('KickF', 'الركل F'), ('Interact: E', 'التفاعل E'), ('[Space] Jump', '[Space] القفز'),
     ('Skip [Hold]', 'التخطي (اضغط مطولاً)'), ('Skip [Hold)', 'التخطي (اضغط مطولاً)'), ('(Hold) Skip', '(اضغط مطولاً) التخطي'),
     ('Talk Hold E', 'التحدث: اضغط مطولاً على E'), ('Hold Left Shit to sprint', 'اضغط مطولاً على Left Shift للركض السريع'),
     ('Hold F', 'اضغط مطولاً على F'), ('Hold', 'اضغط مطولاً'), ('14 in.', '14 بوصة'), ('6 ft', '6 قدم')])
@@ -93,6 +93,13 @@ def test_control_hints_keep_the_name_of_their_key(text, arabic):
 def test_words_that_only_look_like_a_key_are_translated(text):
     from arabic_lens.phrases import control_hint, known_phrase
     assert control_hint(text) is None and known_phrase(text) is None
+
+
+@pytest.mark.parametrize('text, arabic', [('Day 4 Thu 221 PM', 'اليوم 4، الخميس، 2:21 مساءً'), ('Day 4 Thu 1105 AM', 'اليوم 4، الخميس، 11:05 صباحًا'),
+                                          ('Sun.', 'الأحد'), ('Sun', None), ('Thu 981 PM', None), ('Day 4 Thu 221', None)])
+def test_a_time_without_its_colon_and_a_weekday(text, arabic):
+    from arabic_lens.phrases import known_phrase
+    assert known_phrase(text) == arabic
 
 
 def test_fixed_phrases_are_clean_arabic():

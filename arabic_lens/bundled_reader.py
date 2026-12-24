@@ -259,10 +259,13 @@ def scrap(words):
 
 def without_marker(words):
     """Drop a checkbox or bullet picture read as the first letter of a label
-    in capitals: "O PROCEED TO SECOND TARGET" would become "or proceed"."""
+    in capitals or of a quest: "O PROCEED TO SECOND TARGET" would become "or
+    proceed" and "O Investigate the sewer" would call someone."""
     rest = [text for text, _ in words[1:]]
-    if (len(rest) >= 2 and words[0][0] in {'O', '0', 'D', 'C', 'Q', '[', ']', '[]', '|', '□', '■'}
-            and all(text.upper() == text for text in rest) and sum(map(str.isalpha, ''.join(rest))) >= 8):
+    capitals = all(text.upper() == text for text in rest)
+    if (len(rest) >= 2 and sum(map(str.isalpha, ''.join(rest))) >= 8 and (
+            capitals and words[0][0] in {'O', '0', 'D', 'C', 'Q', '[', ']', '[]', '|', '□', '■'}
+            or words[0][0] == 'O' and re.fullmatch('[A-Z][a-z]{2,}', rest[0]))):
         text, r = words[1]
         edge = round(.2 * r.h)  # The network marks the middle of a letter.
         return [(text, Rect(r.x - edge, r.y, r.w + edge, r.h))] + words[2:]

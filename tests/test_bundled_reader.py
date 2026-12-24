@@ -181,6 +181,8 @@ def test_a_checkbox_before_a_label_is_not_a_letter():
     row = lambda *texts: [(text, Rect(100 + 60 * i, 20, 50, 16)) for i, text in enumerate(texts)]
     kept = bundled_reader.without_marker(row('O', 'PROCEED', 'TO', 'SECOND', 'TARGET'))
     assert [text for text, _ in kept] == ['PROCEED', 'TO', 'SECOND', 'TARGET'] and 155 <= kept[0][1].x <= 160
+    kept = bundled_reader.without_marker(row('O', 'Investigate', 'the', 'sewer'))
+    assert [text for text, _ in kept] == ['Investigate', 'the', 'sewer']
     for words in (row('O', 'Captain'), row('I', 'WANT', 'TO', 'LEAVE'), row('D', 'pad', 'moves', 'you'), row('C', 'MAJOR'), row('O')):
         assert bundled_reader.without_marker(words) == words
 
