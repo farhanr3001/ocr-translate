@@ -26,10 +26,14 @@ MARK = re.compile('[' + MARKS + ']')
 PICTURE = re.compile('[©®™°¤§¶†‡※@\u2190-\u21ff\u2300-\u23ff\u2460-\u24ff\u25a0-\u27bf\u2b00-\u2bff\ufffd\U0001F000-\U0001FAFF\ufe0f]+')
 # "Hold (LT) to" with little room around the button comes back as "Hold@to".
 GLUED = re.compile("([A-Za-z'’]{2,})(" + PICTURE.pattern + ')([A-Za-z]*[.,!?]?)')
+# A key's lettering glued on: "PressCTR to", "Press ESand", "pressr".
+RUN_ON = (re.compile('([A-Za-z]+[a-z])([A-Z0-9]{1,5})'), re.compile('([A-Z0-9]{1,4})([a-z]{2,})'),
+          re.compile(r'((?i:press|holding|hold|tap|click|push|hit|use))(\w{1,4})'))
 # A button's own lettering ("E", "L2"), or what a round one is misread as.
 KEY = re.compile('[A-Za-z0-9]|[A-Z][0-9]{1,2}|[LRZ][TBSLR123]|(?i:tab|alt|esc|del|ctrl|shift|space|enter)')
 # Numbers and punctuation stand for themselves: "(5)", "250", "&", "...".
 ORDINARY = re.compile(r'[\W\d]*\d[\W\d]+|[\W\d]+\d[\W\d]*|[&+/\-=–—.,:;!?…"\'‘’“”%$£€#*•·<>()،؛؟]+')
+BUTTON_VERB = re.compile('press|hold|holding|tap|click|push|hit|use', re.I)
 SENTENCE_WORDS = frozenset('a an the to for and or of on in at with from by you your i my is are it this that will can when until while then if not'.split())
 
 
@@ -61,7 +65,12 @@ def mark(text, icons):
             if icon.place != count:
                 return text  # The words changed since: do not guess a place.
             result.append(MARKS[index] + ' ')
-        result.append(word)
+        inside = waiting[0][1].place - count if waiting else 0
+        if 0 < inside < len(word) and not re.search(r'\w', word[inside:]):
+            # "holding (F2)." keeps its full stop behind the picture.
+            result.append(word[:inside] + ' ' + MARKS[waiting.pop(0)[0]] + word[inside:])
+        else:
+            result.append(word)
         count += _letters(word)
     for index, icon in waiting:
         if icon.place != count:
@@ -105,6 +114,7 @@ class _Word:
     text: str
     rect: Rect
     line: int  # Index of the recognized line it came from.
+    glued: bool = False  # Was read as one word with the one before it.
 
 
 @dataclass(frozen=True)
@@ -388,10 +398,53 @@ def _after(image, kind, words, last, moving):
                 return None  # Grows out of the word: a selection or a highlight.
             near.append(blob)
             edge = blob.rect.right
+        if len(near) > 1 and max(near[-1].rect.w, near[-1].rect.h) < cap * .4 and abs(near[-1].rect.bottom - kind.base) < cap * .2:
+            near.pop()  # The full stop.
         if (near and all(_pictorial(blob, kind, _within(blob, misread)) for blob in near)
                 and sum(len(_within(blob, misread)) for blob in near) == len(misread)):
             return start + 1, near
     return None
+
+
+def _before(image, kind, words, first):
+    """(first word kept, icons) that begin a row, or None."""
+    cap = kind.cap
+    for stop in range(first, -1, -1):
+        misread = words[:stop]
+        right = words[stop].rect.x
+        left = max(round(cap), min([right] + [word.rect.x for word in misread]) - round(cap * 4))
+        found = right - left >= cap and _blobs(image, kind, left, right, most_uneven=.06)
+        if not found:
+            continue
+        blobs, _, edge = found
+        near = []
+        for blob in reversed(blobs):
+            if edge - blob.rect.right > cap * 1.15:
+                break
+            near.insert(0, blob)
+            edge = blob.rect.x
+        if (near and all(_pictorial(blob, kind, _within(blob, misread)) for blob in near)
+                and sum(len(_within(blob, misread)) for blob in near) == len(misread)):
+            return stop, near
+    return None
+
+
+def _wrapped(lines, word, left):
+    """Whether a row that starts at `left` goes on with the sentence above it.
+
+    A picture before a label or a new sentence stays where it is, uncovered:
+    only inside a sentence does it have to move with the words."""
+    if not word.text[:1].islower():
+        return False
+    r = word.rect
+    for row in _rows(lines):  # (A row with an icon may still be in two pieces.)
+        first, last = lines[row[0]], lines[row[-1]]
+        height = min(first.rect.h, last.rect.h)
+        if (0 <= r.y - first.rect.y - .6 * height < 2.2 * r.h and abs(first.rect.x - left) < 1.5 * r.h
+                and last.rect.right > r.right and max(height, r.h) < 1.6 * min(height, r.h)
+                and not re.search('[.!?:…]$', last.text.strip())):
+            return True
+    return False
 
 
 def _rows(lines):
@@ -425,9 +478,13 @@ def _unglued(image, words):
     The widest gaps in the ink say where; whether it is a picture at all is
     judged later like for any other.
     """
+    from .text import plausible_word
     result = []
     for word in words:
         parts = GLUED.fullmatch(word.text)
+        if not parts and word.text.isalnum() and not plausible_word(word.text):
+            parts = next((found for form in RUN_ON if (found := form.fullmatch(word.text))
+                          and any(plausible_word(text) and len(text) > 1 for text in found.groups())), None)
         ink = parts and _columns(image, word.rect)
         texts = [text for text in parts.groups() if text] if parts else ()
         if not ink or len(ink) < len(texts):
@@ -437,7 +494,7 @@ def _unglued(image, words):
         starts = [0, *sorted(gaps), len(ink)]
         for text, first, stop in zip(texts, starts, starts[1:]):
             left, right = ink[first][0], ink[stop - 1][1]
-            result.append(_Word(text, Rect(left, word.rect.y, max(1, right - left), word.rect.h), word.line))
+            result.append(_Word(text, Rect(left, word.rect.y, max(1, right - left), word.rect.h), word.line, first > 0))
     return result
 
 
@@ -496,7 +553,12 @@ def find_icons(image, lines, moving=False):
 def _row_icons(image, lines, words, moving):
     """[(line indexes, new line)] for the sentences with icons on one row."""
     height = float(np.median([word.rect.h for word in words]))
-    solid = [i for i, word in enumerate(words) if not _suspicious(word)]
+    lower = sum(word.text.islower() for word in words) >= .5 * len(words)
+    # Half-read key names are words, too: "press AT to jump", "Press Es and".
+    solid = [i for i, word in enumerate(words) if not _suspicious(word)
+             and not (lower and re.fullmatch('[A-Z][A-Z0-9]{1,4}', word.text))
+             and not (i and len(word.text) <= 4 and BUTTON_VERB.fullmatch(words[i - 1].text)
+                      and word.text.casefold() not in SENTENCE_WORDS)]
     if not solid:
         return []
 
@@ -537,6 +599,11 @@ def _row_icons(image, lines, words, moving):
             ending = kind and _after(image, kind, words, chain[-1], moving)
             if ending:
                 inner[ending[0] - 1] = (len(words), ending[1])
+        if chain[0] == solid[0] and words[chain[0]].text[:1].islower():
+            kind = kind or _measure(image, texts)
+            start = kind and _before(image, kind, words, chain[0])
+            if start and _wrapped(lines, words[start[0]], start[1][0].rect.x):
+                inner[-1] = (start[0], start[1])
         block = _rebuilt(image, kind, lines, words, chain, inner) if inner else None
         if block is not None:
             result.append(block)
@@ -565,15 +632,20 @@ def _rebuilt(image, kind, lines, words, chain, inner):
         line = lines[index]
         if line.text != repair_reading(clean_source_text(' '.join(text for text, _, _ in line.words))):
             return None
+    if -1 in inner:
+        add(inner[-1][1])
     for i, word in enumerate(words):
         if word.line in used and i not in taken:
-            tokens.append(word.text)
+            if word.glued and i - 1 not in inner and i - 1 not in taken and tokens:
+                tokens[-1] += word.text  # No picture between them after all.
+            else:
+                tokens.append(word.text)
             pieces.append(word.rect)
         if i in inner:
             add(inner[i][1])
     text, icons = unmark(repair_reading(clean_source_text(' '.join(tokens))), icons)
-    if len(icons) != count:
-        return None
+    if len(icons) != count or len(MARK.findall(mark(text, icons))) != count:
+        return None  # Not certain where they belong: leave the line as it was.
     pieces += [icon.rect for icon in icons]
     left, right = min(r.x for r in pieces), max(r.right for r in pieces)
     whole = [lines[index] for index in sorted(used, key=lambda i: lines[i].rect.x)]

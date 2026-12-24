@@ -46,7 +46,7 @@ def clean_source_text(text):
     def clean_line(line):
         head = re.match(r'^\s*[•●▪·*\-–]\s+(?=\S)', line)
         start = head.end() if head else 0
-        body = re.sub(r'(?:(?<=\s)|^)[•●▪■□◆◇★☆♦♥❤✓✔✗✘™®©°¤§¶†‡※◎○◉⬤�]+(?=\s|$)', ' ', line[start:])
+        body = re.sub(r'(?:(?<=\s)|^)[•●▪■□▣◆◇★☆♦♥❤✓✔✗✘™®©°¤§¶†‡※◎○◉⬤�]+(?=\s|$)', ' ', line[start:])
         body = re.sub('[\U0001F000-\U0001FAFF☀-➿①-⓿️‍]+', ' ', body)
         return line[:start] + re.sub(r'[ \t]{2,}', ' ', body).strip(' \t')
     return '\n'.join(clean_line(line) for line in text.split('\n'))
