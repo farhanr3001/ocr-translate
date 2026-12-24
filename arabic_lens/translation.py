@@ -5,6 +5,7 @@ from typing import Protocol
 from urllib.parse import urlparse
 import httpx
 from .config import protect_secret
+from .phrases import clock, settled_words
 from .languages import arabic_label, is_arabic, label, letters_of, other, plain_instruction, source_of
 
 
@@ -177,7 +178,7 @@ class TranslationService:
                  'API':'واجهة برمجة التطبيقات', 'FPS':'إطارات في الثانية'}
         if text.strip() in terms:
             return terms[text.strip()]
-        known = arabic_label(text)
+        known = arabic_label(text) or clock(text)
         if known:
             return known
         from .chat import split_speaker, prepare_chat, has_translatable_words
@@ -194,7 +195,7 @@ class TranslationService:
         body, keep = prepare_chat(body, chat=bool(speaker))
         if not has_translatable_words(body):
             return bullet + body  # Only emotes/acronyms/links: nothing to translate.
-        translated = clean_translation(await self._provider_translate(plain_instruction(body), keep))
+        translated = settled_words(clean_translation(await self._provider_translate(plain_instruction(body), keep)))
         restored = restore_values(body, translated)
         if restored is not None:
             return bullet + restored
