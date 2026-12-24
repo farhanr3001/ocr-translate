@@ -26,7 +26,7 @@ def test_sentences_are_told_apart(text, parts):
 
 
 @pytest.mark.parametrize('text, rewritten', [('Hold to go prone', 'Press and hold to go prone'),
-    ('Hold E to open the door', 'Press and hold E to open the door'), ('Hold [RT] to aim', 'Press and hold [RT] to aim'),
+    ('Hold E to open the door', 'Press and hold E to open the door'), ('Hold [RT] to aim', 'Press and hold [RT] to aim the weapon'),
     ('Hold left mouse button to fire', 'Press and hold left mouse button to fire'),
     ('Hold on to me!', 'Hold on to me!'), ('Hold fire until I say so.', 'Hold fire until I say so.'),
     ('Hold him to his word.', 'Hold him to his word.')])

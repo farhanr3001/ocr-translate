@@ -5,7 +5,7 @@ import time
 import math
 from dataclasses import replace
 from PySide6.QtCore import QObject, Signal
-from .windows import CaptureService, PreviewCaptureService, active_window, window_identity, source_window_current, window_at_rect
+from .windows import CaptureService, PreviewCaptureService, active_window, window_identity, source_window_current, window_at_rect, monitor_rect, unfocused
 from .models import Rect, Translation, neighboring_line_pitch
 from .ocr import WindowsOcrProvider, OcrService
 from .translation import HttpTranslationProvider, TranslationService, TranslationError
@@ -530,6 +530,10 @@ class Engine(QObject):
                     self.zone_states.clear()
                     frame_generation = self.generation
                 active = active_window(False if self.settings.watch_fullscreen else self.settings.active_only)
+                if active:
+                    self.unfocused_since = None
+                elif self.settings.watch_fullscreen:
+                    active = Engine._screen_without_focus(self, started)
                 if active and self.app_blocks.blocked(active[0]):
                     # An explicit app exclusion is different from a transient
                     # focus gap. Stop that Watch context and its jobs without
@@ -629,6 +633,20 @@ class Engine(QObject):
             self._cancel_jobs()
             self.watch_cleared.emit()
             self.watch_changed.emit(False)
+
+    def _screen_without_focus(self, now):
+        """Full-screen Watch goes on once nothing has had the focus for a second."""
+        if not unfocused():  # Our own window is in front.
+            self.unfocused_since = None
+            return None
+        if getattr(self, 'unfocused_since', None) is None:
+            self.unfocused_since = now
+        if now - self.unfocused_since < 1:
+            return None
+        context = self.context
+        screen = context[1][0] if context and context[0] and context[1] else monitor_rect()
+        beneath = window_at_rect(screen)  # An excluded app stays excluded.
+        return beneath[0] if beneath else 0, screen, ''
 
     @staticmethod
     def _watch_scan_priority(states, entry, np):

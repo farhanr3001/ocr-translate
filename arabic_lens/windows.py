@@ -12,6 +12,7 @@ user32 = C.WinDLL("user32", use_last_error=True)
 gdi32 = C.WinDLL("gdi32", use_last_error=True)
 user32.GetForegroundWindow.restype = W.HWND
 user32.WindowFromPoint.argtypes = [W.POINT]
+user32.MonitorFromPoint.argtypes = [W.POINT, W.DWORD]
 user32.WindowFromPoint.restype = W.HWND
 user32.GetAncestor.argtypes = [W.HWND, W.UINT]
 user32.GetAncestor.restype = W.HWND
@@ -86,10 +87,17 @@ def physical_monitors():
     return found
 
 
-def monitor_rect(hwnd):
+def monitor_rect(hwnd=None):
+    """The screen of a window or, without one, the screen with the mouse pointer."""
     info = MonitorInfo()
     info.size = C.sizeof(info)
-    if not user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), C.byref(info)):
+    if hwnd:
+        monitor = user32.MonitorFromWindow(hwnd, 2)
+    else:
+        point = W.POINT()
+        user32.GetCursorPos(C.byref(point))
+        monitor = user32.MonitorFromPoint(point, 1)
+    if not user32.GetMonitorInfoW(monitor, C.byref(info)):
         raise OSError("Monitor unavailable")
     r = info.monitor
     return Rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
@@ -111,6 +119,14 @@ def active_window(active_only=True):
         return None
     rect = Rect(r.left, r.top, r.right - r.left, r.bottom - r.top).intersect(monitor)
     return (int(hwnd), rect, title.value) if rect.w > 30 and rect.h > 30 else None
+
+
+def unfocused():
+    """True while no usable window has the keyboard. Windows leaves nothing
+    focused after some windows close, or keeps a minimized one; the picture on
+    screen is still there to translate."""
+    hwnd = user32.GetForegroundWindow()
+    return not hwnd or bool(user32.IsIconic(hwnd))
 
 
 def window_identity(hwnd):
