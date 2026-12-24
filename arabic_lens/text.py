@@ -315,6 +315,27 @@ def _same_arabic_column(block, line):
             or abs(last.x + last.right - line.rect.x - line.rect.right) < 2 * line.rect.h)
 
 
+def goes_on(left_text, left, right_text, right):
+    """Two pieces found on one row are one sentence: "center of the screen to
+    Tag" and "him". A small first letter close behind the other piece says so."""
+    low, high = sorted((left.h, right.h))
+    return bool(re.match('[a-z]', right_text) and re.search('[A-Za-z,]$', left_text) and high < 1.6 * low
+                and min(left.bottom, right.bottom) - max(left.y, right.y) > .6 * low
+                and -.2 * low < right.x - left.right < 1.1 * high)
+
+
+def continued_rows(lines):
+    from .icons import joined
+    for right in sorted(lines, key=lambda line: line.rect.x):
+        left = next((line for line in lines if line is not right and line.container == right.container
+                     and goes_on(line.text, line.rect, right.text, right.rect)), None)
+        if left is not None:
+            text, icons = joined(left, right)
+            whole = TextBlock(text, left.rect.union(right.rect), left.confidence, False, left.container, icons=icons)
+            lines = [whole if line is left else line for line in lines if line is not right]
+    return lines
+
+
 def group_lines(lines, area_width=None):
     """Join vertically adjacent lines in the same column, never individual words."""
     from .icons import joined
@@ -353,7 +374,9 @@ def group_lines(lines, area_width=None):
             previous_height = getattr(block, '_line_height', a.h)
             # Windows OCR reports a short height for words without ascenders
             # or descenders ("arrive"); a lowercase continuation may differ more.
-            if max(previous_height, b.h) > min(previous_height, b.h) * (2.2 if continuation else 1.4):
+            sentence = continuation or (line.container and re.search('[A-Za-z,]$', block.text) and re.match('[a-z]', line.text)
+                                        and min(len(block.text.split()), len(line.text.split())) >= 4)
+            if max(previous_height, b.h) > min(previous_height, b.h) * (2.2 if sentence else 1.4):
                 continue
             horizontal = max(0, min(a.right, b.right) - max(a.x, b.x)) / max(1, min(a.w, b.w))
             gap = b.y - a.bottom

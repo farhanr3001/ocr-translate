@@ -271,6 +271,11 @@ def reconcile_zone_blocks(engine, state, bounds, blocks):
                 if piece_of(block.text, absolute, segment.block, old_rect, segment.line_height) or (
                         same and len(block.text) <= len(segment.text) + 3):
                     duplicate = True
+                    # Shown here before the other unit had it all? Then it goes.
+                    for own in list(state['scene'].segments.values()):
+                        r = own.rect
+                        if same_place_text(own.text, Rect(bounds.x + r.x, bounds.y + r.y, r.w, r.h), block.text, absolute):
+                            engine._retire_segment(state, own.id)
                     break
                 if piece_of(segment.text, old_rect, block, absolute, first_line_height(block)) or same:
                     engine._retire_segment(other, segment.id)

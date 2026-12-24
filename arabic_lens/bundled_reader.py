@@ -273,18 +273,12 @@ def without_marker(words):
 
 
 def continued(lines):
-    """Join a row that was found in two pieces: "Keep target in the center to Tag"
-    and "him". A small first letter close behind goes on with the sentence."""
+    """Join a row that was found in two pieces (see `goes_on`)."""
+    from .text import goes_on
     box = lambda words: words[0][1].union(words[-1][1])
     for right in sorted(lines, key=lambda line: line[0][0][1].x):
-        if not re.match('[a-z]', right[0][0][0]):
-            continue
-        r = box(right[0])
         for left in lines:
-            l = box(left[0])
-            low, high = sorted((l.h, r.h))
-            if (left is not right and re.search('[A-Za-z,]$', left[0][-1][0]) and high < 1.6 * low
-                    and min(l.bottom, r.bottom) - max(l.y, r.y) > .6 * low and -.2 * low < r.x - l.right < 1.1 * high):
+            if left is not right and goes_on(left[0][-1][0], box(left[0]), right[0][0][0], box(right[0])):
                 whole = left[0] + right[0], min(left[1], right[1])
                 lines = [whole if line is left else line for line in lines if line is not right]
                 break

@@ -13,7 +13,7 @@ from arabic_lens.models import Rect, TextBlock
 from arabic_lens.ocr import WindowsOcrProvider
 from arabic_lens.readings import believable, text_appeared
 from arabic_lens.scene import TextScene
-from arabic_lens.text import group_lines, is_list_item, repair_reading
+from arabic_lens.text import continued_rows, group_lines, is_list_item, repair_reading
 
 TILE = Rect(512, 624, 896, 456)
 CORE = Rect(768, 720, 384, 360)
@@ -203,6 +203,9 @@ def test_a_row_found_in_two_pieces_is_one_row():
     for right in (piece('him', 440, 26), piece('Him', 416, 26), piece('him', 416, 26, 60)):  # Far, new, large.
         assert len(joined(piece('to Tag', 354, 47), right)) == 2
     assert len(joined(piece('Done.', 354, 47), piece('him', 416, 26))) == 2
+    # The Windows reader does the same.
+    rows = continued_rows([line('him', 412, 707, 30, 21), line('TAGGING', 48, 652, 111, 30), line('Keep target in center to Tag', 53, 707, 346, 26)])
+    assert [r.text for r in rows] == ['TAGGING', 'Keep target in center to Tag him'] and rows[1].rect == Rect(53, 707, 389, 26)
 
 
 @pytest.mark.parametrize('brightness', [255, 60, 36])
@@ -214,3 +217,49 @@ def test_text_read_while_it_faded_is_not_seen_in_the_empty_place(brightness):
     noise = np.random.default_rng(5).integers(-2, 3, letters.shape)
     assert VisualAnchors.identical(np.clip(letters + noise, 0, 255).astype(np.uint8), letters)
     assert not VisualAnchors.identical(empty, letters)
+
+
+def test_rows_of_a_known_paragraph_stay_that_paragraph():
+    rows = [line('The road north is closed after sunset. Travellers should', 71, 465, 416, 26),
+            line('stay on the stone path, because the guards watch it.', 71, 491, 395, 26)]
+    scene, area = TextScene('watch-4-'), Rect(0, 400, 600, 200)
+    image = np.zeros((700, 640, 4), np.uint8)
+    whole = TextBlock(rows[0].text + ' ' + rows[1].text, rows[0].rect.union(rows[1].rect))
+    whole._last_line = rows[1]
+    scene.reconcile([whole], [area], image, 1)
+    known = list(scene.segments)
+    blocks = scene.rejoined([line(r.text.replace('stone', 'stane'), r.rect.x, r.rect.y, r.rect.w, r.rect.h) for r in rows])
+    assert len(blocks) == 1 and blocks[0].rect == whole.rect
+    added, _, _, removed, _ = scene.reconcile(blocks, [area], image, 2)
+    assert not added and not removed and list(scene.segments) == known
+    other = [rows[0], line('Beware of the wolves near the old mill!', 71, 491, 395, 26)]
+    assert scene.rejoined(other) == other  # Another second row: nothing is taken for the known text.
+
+
+def test_a_piece_shown_early_goes_when_its_neighbour_has_the_whole_row():
+    row = line('Keep target in center of the screen to Tag him', 53, 88, 389, 25)
+    states = {6: {'scene': TextScene('a'), 'bounds': Rect(128, 264, 896, 552)}, 10: {'scene': TextScene('b'), 'bounds': Rect(0, 620, 640, 460)}}
+    blank = np.zeros((552, 896, 4), np.uint8)
+    him = line('him', 284, 443, 30, 21)
+    states[6]['scene'].reconcile([him], [Rect(0, 0, 896, 552)], blank, 1)
+    states[10]['scene'].reconcile([row], [Rect(0, 0, 640, 460)], blank, 1)
+    gone = []
+
+    def retire(state, identifier):
+        gone.append(identifier)
+        state['scene'].remove(identifier)
+    fake = SimpleNamespace(zone_states=states, _retire_segment=retire)
+    assert engine_module.reconcile_zone_blocks(fake, states[6], states[6]['bounds'], [him]) == []
+    assert len(gone) == 1 and not states[6]['scene'].segments and states[10]['scene'].segments
+
+
+def test_a_tall_first_row_in_a_box_still_belongs_to_its_paragraph():
+    box = Rect(61, 158, 428, 71)
+    rows = [TextBlock(text, rect, container=box) for text, rect in (
+        ('The road north is closed after sunset. Travel with a lantern and', Rect(73, 160, 414, 20)),
+        ('stay on the stone path, because the guards will not open the', Rect(71, 186, 395, 14)),
+        ('gate for anyone without a pass.', Rect(71, 207, 205, 14)))]
+    assert len(group_lines(rows)) == 1
+    rows[0].text = 'NEW GAME'
+    rows[1].text = 'continue the last game from here'
+    assert len(group_lines(rows[:2])) == 2

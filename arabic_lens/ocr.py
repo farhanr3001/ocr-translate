@@ -319,9 +319,9 @@ class OcrService:
 
     def _group(self, lines, manual):
         # Filter complete reconstructed blocks, not individual wrapped lines.
-        from .text import align_list_columns
+        from .text import align_list_columns, continued_rows
         from .chat import join_speaker_runs
-        return align_list_columns(group_lines(join_speaker_runs(lines), getattr(self, 'area_width', None)))
+        return align_list_columns(group_lines(continued_rows(join_speaker_runs(lines)), getattr(self, 'area_width', None)))
 
 
 def residual_text_regions(image, recognized):

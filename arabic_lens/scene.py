@@ -501,10 +501,14 @@ class TextScene:
         """Blocks with the pieces of a known row put together again.
 
         Over moving scenery one look reads "Tag him" and the next "Tag", "him".
-        Two pieces that make up the row as it was read before are that row.
+        Two pieces that make up the row as it was read before are that row, and
+        rows that make up a known paragraph are that paragraph.
         """
         for segment in self.segments.values():
-            if segment.rect.h >= segment.line_height * 1.6 or ' ' not in segment.key:
+            if segment.rect.h >= segment.line_height * 1.6:
+                blocks = self._same_paragraph(segment, blocks)
+                continue
+            if ' ' not in segment.key:
                 continue
             row = [b for b in blocks if b.rect.h < segment.line_height * 1.8
                    and min(b.rect.bottom, segment.rect.bottom) - max(b.rect.y, segment.rect.y) >= .6 * min(b.rect.h, segment.rect.h)
@@ -513,7 +517,7 @@ class TextScene:
                 continue
             left, right = sorted(row, key=lambda b: b.rect.x)
             key, end = normalize(f'{left.text} {right.text}'), normalize(right.text)
-            if (not end or right.rect.x - left.rect.right > segment.line_height * 1.5 or not segment.key.endswith(end)
+            if (not end or right.rect.x - left.rect.right > segment.line_height * (1.5 if key != segment.key else 4) or not segment.key.endswith(end)
                     or key != segment.key and not same_line_reread(segment.key, key)
                     or similarity(segment.key, key) <= similarity(segment.key, normalize(left.text))):
                 continue
@@ -525,6 +529,28 @@ class TextScene:
                 whole._offset = left._offset
             blocks = [whole if b is left else b for b in blocks if b is not right]
         return blocks
+
+    @staticmethod
+    def _same_paragraph(segment, blocks):
+        parts = [b for b in blocks if (seen := b.rect.intersect(segment.rect)).w * seen.h >= .7 * b.rect.w * b.rect.h]
+        if len(parts) < 2:
+            return blocks
+        parts.sort(key=lambda b: (b.rect.y, b.rect.x))
+        key = normalize(' '.join(b.text for b in parts))
+        if key != segment.key and similarity(key, segment.key) < .9:
+            return blocks
+        first, lines, offset = parts[0], [], getattr(parts[0], '_offset', (0, 0))
+        whole = TextBlock(first.text, first.rect, first.confidence, False, first.container, icons=first.icons)
+        for part in parts:
+            if part is not first:
+                whole.text, whole.icons = joined(whole, part)
+                whole.rect = whole.rect.union(part.rect)
+            if getattr(part, '_offset', offset) == offset:
+                lines += getattr(part, '_lines', None) or []
+        whole._offset = offset
+        if lines:
+            whole._lines, whole._last_line = lines, lines[-1]
+        return [whole if b is first else b for b in blocks if b is first or not any(b is part for part in parts)]
 
     @staticmethod
     def _unmoved(segment, block, image):
