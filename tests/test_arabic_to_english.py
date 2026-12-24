@@ -130,6 +130,62 @@ def test_english_covers_the_arabic_and_grows_to_its_left(qt):
         mirrored.clear()
 
 
+def shown(source, text, english, height, avoid=()):
+    settings = Settings(source_language='ar')
+    settings.overlay.fade_ms, settings.overlay.position = 0, 'Replace'
+    manager = OverlayManager(settings, lambda error: None)
+    result = Translation('one', text, english, source, line_height=height, avoid_regions=list(avoid))
+    manager.show(result)
+    return manager, manager.windows['one']
+
+
+@pytest.fixture
+def covering(monkeypatch):
+    """Placement as on every PC where Windows honours capture exclusion."""
+    monkeypatch.setattr('arabic_lens.overlay.exclude_capture', lambda window: True)
+
+
+def longest_word(overlay):
+    from PySide6.QtGui import QFontMetricsF
+    metrics = QFontMetricsF(overlay.document.defaultFont())
+    return max(metrics.horizontalAdvance(word) for word in overlay.document.toPlainText().split())
+
+
+def test_english_words_are_never_split_in_a_narrow_menu(qt, covering):
+    neighbours = [Rect(510, 12, 74, 20), Rect(634, 12, 60, 20)]
+    manager, overlay = shown(Rect(599, 14, 22, 15), 'ملف', 'File', 15, neighbours)
+    try:
+        assert longest_word(overlay) <= overlay.width()
+        assert overlay.height() <= 26
+        assert overlay.x() <= 599 and overlay.x() + overlay.width() >= 621
+    finally:
+        manager.clear()
+
+
+def test_long_english_paragraph_stays_off_the_text_below(qt, covering):
+    below = Rect(680, 164, 504, 28)
+    manager, overlay = shown(Rect(599, 108, 585, 52),
+        'أعلنت الشركة اليوم عن إطلاق خدمة جديدة تتيح للمستخدمين ترجمة النصوص من أي شاشة مباشرة، دون الحاجة إلى اتصال.',
+        'The company today announced the launch of a new service that allows users to translate texts from any screen '
+        'directly, without the need for an Internet connection or a paid account.', 26, [below])
+    try:
+        assert overlay.y() + overlay.height() <= below.y
+        assert overlay.document.defaultFont().pixelSize() >= 14
+    finally:
+        manager.clear()
+
+
+def test_english_type_matches_the_size_of_the_arabic_it_covers(qt, covering):
+    from arabic_lens.overlay import TranslationOverlay
+    settings = Settings()
+    settings.overlay.font_size = 30
+    for rtl, expected in ((True, 22), (False, 18)):
+        overlay = TranslationOverlay(settings.overlay, 'هل وصلت؟' if rtl else 'Did you arrive?', rtl)
+        overlay.fit_to_source(Rect(300, 100, 260, 22), max_extra=100, line_height=22)
+        assert overlay.document.defaultFont().pixelSize() == expected
+        overlay.deleteLater()
+
+
 def test_settings_offer_a_from_and_into_choice(qt, tmp_path):
     settings = Settings()
     store = TranslationStore(tmp_path / 'ui.db', settings)

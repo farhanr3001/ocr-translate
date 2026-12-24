@@ -1034,7 +1034,13 @@ def run(directory=None, minimized=False, smoke=False):
                     dict(success=success, offscreen_pixels=background_smoke, **details),
                     ensure_ascii=False), encoding='utf-8')
                 fixture.close()
-                qt.exit(0 if success else 1)
+                from .bundled_reader import self_test
+                try:
+                    reader = self_test()
+                except Exception as error:
+                    reader = {'success': False, 'error': f'{type(error).__name__}: {error}'}
+                (path / 'reader.json').write_text(json.dumps(reader, ensure_ascii=False), encoding='utf-8')
+                qt.exit(0 if success and reader['success'] else 1)
             def translated(result):
                 if result.id != 'manual':
                     return

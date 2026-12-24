@@ -92,13 +92,13 @@ class WindowsOcrProvider:
                 raise
             lines, clock_lines = self._blocks(image, result.lines, scale)
             from .numeric_ocr import recover_numeric_tails, reread_clock
-            from .text import clean_source_text
+            from .text import clean_source_text, repair_reading
             for block, tokens, boxes, uncertain in clock_lines:
                 for index in uncertain:
                     box = boxes[index]
                     rect = Rect(*(round(value / scale) for value in (box.x, box.y, box.width, box.height)))
                     tokens[index] = await reread_clock(self, original_image, rect, tokens[index])
-                block.text = clean_source_text(' '.join(tokens))
+                block.text = repair_reading(clean_source_text(' '.join(tokens)))
             await recover_numeric_tails(self, original_image, lines)
             return lines
         finally:
@@ -109,7 +109,7 @@ class WindowsOcrProvider:
         lines = []
         clock_lines = []
         from .numeric_ocr import UNCLEAR_CLOCK
-        from .text import clean_source_text
+        from .text import clean_source_text, repair_reading
         # Positions of values left untranslated in the game ("85 / 100"),
         # so overlays can keep clear of them.
         self.last_values = []
@@ -126,7 +126,7 @@ class WindowsOcrProvider:
             bottom = max(b.y + b.height for b in boxes)
             converted = Rect(*(round(v / scale) for v in (container.x, container.y, container.w, container.h))) if container else None
             tokens = [word.text for word in words]
-            block = TextBlock(clean_source_text(' '.join(tokens)),
+            block = TextBlock(repair_reading(clean_source_text(' '.join(tokens))),
                 Rect(round(x / scale), round(y / scale), round((right - x) / scale), round((bottom - y) / scale)),
                 standalone=standalone, container=converted)
             lines.append(block)

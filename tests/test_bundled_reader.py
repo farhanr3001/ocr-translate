@@ -9,8 +9,9 @@ import pytest
 from arabic_lens import bundled_reader
 from arabic_lens.bundled_reader import ArabicOcrProvider, ArabicReader, LatinReader, Network, clean_arabic, logical_order
 from arabic_lens.config import Settings
+from arabic_lens.models import Rect
 from arabic_lens.ocr import OcrService, WindowsOcrProvider
-from arabic_lens.text import READOUT, TextFilterService, normalize
+from arabic_lens.text import READOUT, TextFilterService, normalize, repair_reading
 
 
 def scenery(seed, shape=(360, 640)):
@@ -35,6 +36,13 @@ def test_captions_over_busy_scenery_are_read_with_word_positions():
         lefts = [word.bounding_rect.x for word in words]
         assert lefts == sorted(lefts) and abs(lefts[0] - 60) < 14
         assert all(abs(word.bounding_rect.y + word.bounding_rect.height / 2 - 192) < 14 for word in words)
+
+
+def test_pieces_of_a_line_join_but_columns_and_rows_do_not():
+    pieces = [Rect(228, 20, 160, 30), Rect(32, 22, 66, 27), Rect(104, 28, 40, 20), Rect(150, 21, 74, 29)]
+    assert bundled_reader._whole_rows(pieces) == [Rect(32, 20, 356, 30)]
+    apart = [Rect(30, 20, 100, 30), Rect(170, 20, 100, 30), Rect(30, 52, 100, 30), Rect(132, 12, 60, 70)]
+    assert sorted(bundled_reader._whole_rows(apart), key=str) == sorted(apart, key=str)
 
 
 def test_empty_scenery_gives_no_text():
@@ -118,6 +126,11 @@ def test_arabic_lines_are_read_in_order_with_their_numbers(draw_arabic):
     assert all(abs(block.rect.right - 740) < 14 for block in blocks)
 
 
+def test_packaged_self_test_reads_both_alphabets_and_translates(draw_arabic):
+    result = bundled_reader.self_test()
+    assert result['success'], result
+
+
 def test_an_unchanged_arabic_screen_is_not_read_again(draw_arabic):
     reader = ArabicReader()
     image = draw_arabic(ARABIC_LINES[:3])
@@ -138,3 +151,21 @@ def test_arabic_provider_reports_values_separately(draw_arabic):
                                         ('Level 7', False), ('5 gold coins', False), ('2 more to go', False), ('3 enemies', False)])
 def test_gauges_and_timers_stay_in_the_game(text, value):
     assert bool(READOUT.fullmatch(text)) is value
+
+
+@pytest.mark.parametrize('seen,meant', [
+    ("I'II wait by the fountain.", "I'll wait by the fountain."), ("We'Il go ona boat.", "We'll go on a boat."),
+    ('Hold ona second!', 'Hold on a second!'), ('Tell me ifwe can go.', 'Tell me if we can go.'),
+    ('Boxes in thevan by noon', 'Boxes in the van by noon'), ('This willdrain your battery', 'This will drain your battery'),
+])
+def test_lost_spaces_and_double_l_are_repaired(seen, meant):
+    assert repair_reading(seen) == meant
+
+
+@pytest.mark.parametrize('text', [
+    'The reticle and the hitbox are off', 'Wait for the cooldown to end', 'Change your loadout before spawning',
+    'Finish the onboarding first', 'Pick up a powerup and run', "It's Ona's data on the visa", 'World War II is over now',
+    'Vienna and Asa went home', 'ona', 'nginx uses systemd here', 'The username was theodore99', 'Use kubectl to redeploy it',
+])
+def test_real_words_names_and_compounds_stay_whole(text):
+    assert repair_reading(text) == text

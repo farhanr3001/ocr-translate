@@ -1,6 +1,24 @@
+import time
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget
+
+
+@pytest.fixture(autouse=True)
+def let_the_engine_run_while_waiting(monkeypatch):
+    """PySide's qWait keeps Python's global lock, so the engine's thread gets
+    under 1% of the time it has in the app, whose event loop releases it."""
+    def wait(ms):
+        end = time.perf_counter() + ms / 1000
+        while True:
+            QCoreApplication.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            left = end - time.perf_counter()
+            if left <= 0:
+                return
+            time.sleep(min(left, .005))
+    monkeypatch.setattr(QTest, 'qWait', staticmethod(wait))
 
 
 @pytest.fixture(autouse=True)

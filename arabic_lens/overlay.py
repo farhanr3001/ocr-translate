@@ -1,7 +1,7 @@
 import html
 import math
 from PySide6.QtCore import Qt, QRect, QRectF, QPoint, QTimer, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QPainter, QPen, QTextDocument, QFont, QTextOption, QCursor
+from PySide6.QtGui import QColor, QPainter, QPen, QTextDocument, QFont, QTextOption, QCursor, QFontMetricsF
 from PySide6.QtWidgets import QWidget, QApplication
 from .languages import is_arabic
 from .models import Rect, neighboring_line_pitch
@@ -67,7 +67,7 @@ class ArabicSurface(QWidget):
         self.document = QTextDocument()
         self.fitted = False
         self.compact_line = False
-        self.single_source_row = False
+        self.single_source_row = self.paragraph = False
         self.document.setDocumentMargin(0)
         self.refresh()
 
@@ -100,7 +100,9 @@ class ArabicSurface(QWidget):
         self.fitted = True
         if line_height:
             # Match the English text's size (never larger than the preset).
-            line_font = max(12, min(self.appearance.font_size, round(line_height * 1.0)))
+            # Arabic letters reach further up and down than English ones of the
+            # same type size, so a measured Arabic row overstates it.
+            line_font = max(12, min(self.appearance.font_size, round(line_height * (1.0 if self.rtl else .8))))
             self.appearance = replace(self.appearance, font_size=line_font)
             if source.h < line_height * 1.6:
                 self.single_source_row = True
@@ -170,7 +172,7 @@ class ArabicSurface(QWidget):
         self.setFixedSize(round(self.document.textWidth()) + padding * 2,
                           max(box, round(self.document.size().height()) + padding * 2))
         self.source_box_height = box
-        self.single_line = True  # Sized from its own lines: no later shrinking.
+        self.single_line = self.paragraph = True  # Shrinks only to keep off the text below.
 
     def _fit_single_line(self, source, max_extra, line_font):
         from dataclasses import replace
@@ -189,6 +191,7 @@ class ArabicSurface(QWidget):
             # Far longer than the room beside it: wrap rather than cover more.
             option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
             self.document.setDefaultTextOption(option)
+            self._keep_words_whole(widest - padding * 2)
             self.document.setTextWidth(widest - padding * 2)
         else:
             self.document.setTextWidth(max(source.w, self.document.idealWidth() + 1))
@@ -239,6 +242,7 @@ class ArabicSurface(QWidget):
             option = self.document.defaultTextOption()
             option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
             self.document.setDefaultTextOption(option)
+            self._keep_words_whole(max_width - padding * 2)
             self.document.setTextWidth(max_width - padding * 2)
             self.setFixedSize(max_width, max(getattr(self, 'source_box_height', 0),
                                              round(self.document.size().height()) + padding * 2))
@@ -259,6 +263,24 @@ class ArabicSurface(QWidget):
         self.document.setTextWidth(max_width - padding * 2)
         self.setFixedSize(max_width, max(self.height(), round(self.document.size().height()) + padding * 2))
         self.update()
+
+    def _keep_words_whole(self, width):
+        """Smaller type rather than "Fil/e" in a narrow place. English over a
+        short Arabic label may also shrink a little to stay on its one row."""
+        font = self.document.defaultFont()
+        text, size = self.document.toPlainText(), font.pixelSize()
+
+        def shrink(pieces, minimum):
+            while max(QFontMetricsF(font).horizontalAdvance(piece) for piece in pieces) > width:
+                if font.pixelSize() <= max(9, minimum):
+                    return False
+                font.setPixelSize(font.pixelSize() - 1)
+            return True
+        if text.strip():
+            if self.rtl or not self.single_source_row or not shrink([text], round(size * .75)):
+                font.setPixelSize(size)
+                shrink(text.split(), 9)
+            self.document.setDefaultFont(font)
 
     def limit_height(self, max_height, max_width):
         """Fit within `max_height`: widen up to `max_width`, then reduce the
@@ -552,7 +574,7 @@ class OverlayManager:
             others = avoid + [side(Rect(w.x(), w.y(), w.width(), w.height())) for key, w in self.windows.items()
                               if key != result.id and w.isVisible() and not w.closing]
             bottom = column_limit_below(source, others)
-            if bottom is not None and not getattr(overlay, 'single_line', False):
+            if bottom is not None and (overlay.paragraph or not getattr(overlay, 'single_line', False)):
                 top = source.y - overlay.fit_margin
                 left = source.x - overlay.fit_margin
                 width_limit = right_limit - left - 1 if right_limit is not None else overlay.width() + 80

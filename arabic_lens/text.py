@@ -51,6 +51,33 @@ def clean_source_text(text):
     return '\n'.join(clean_line(line) for line in text.split('\n'))
 
 
+# Small words whose space the recogniser sometimes loses ("ifwe", "ona second").
+BEFORE_A = 'on in is has for of to with at as by was had from like such'.split()
+SMALL = frozenset('the if we you your will and that this with are was can to of in on for my his her our they he she it'.split())
+
+
+@lru_cache(maxsize=4096)
+def _separate(word):
+    if word.endswith('a') and word[:-1] in BEFORE_A:
+        return word[:-1] + ' a'  # Never ordinary English words by themselves.
+    if len(word) < 4 or plausible_word(word):
+        return word
+    # Both halves must be words, one of them a small one: "thevan", "ifwe".
+    # Compounds without a small word ("cooldown", "hitbox") stay whole.
+    splits = [(word[:cut], word[cut:]) for cut in range(2, len(word) - 1)]
+    found = [(a, b) for a, b in splits if (a in SMALL and a not in ('in', 'on', 'for', 'it', 'he') or b in SMALL)
+             and (a in SMALL or len(a) >= 3 and plausible_word(a)) and (b in SMALL or len(b) >= 3 and plausible_word(b))]
+    return ' '.join(found[0]) if len(found) == 1 else word
+
+
+def repair_reading(text):
+    """Undo two certain recognition slips in an English sentence."""
+    text = re.sub(r"(?<=[A-Za-z])(['’])(?:II|Il|lI|I1|1I|1l|l1|11)(?![A-Za-z0-9])", r'\1ll', text)  # "I'II wait"
+    if len(text.split()) < 3:
+        return text
+    return re.sub(r"(?<![\S])[a-z]{3,16}(?=[\s.,!?;:]|$)", lambda m: _separate(m.group()), text)
+
+
 def protected_acronyms(text):
     if not re.search('[a-z]', text):
         return []  # All-caps headings still need normal Arabic translation.

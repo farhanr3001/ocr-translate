@@ -89,8 +89,68 @@ class Network:
             return net.forward()
 
 
+def self_test():
+    """Read one line per alphabet and translate the Arabic one: used by the
+    packaged start-up check, where a missing library would otherwise only show
+    up as quietly worse reading."""
+    import asyncio
+    from PySide6.QtCore import QRect, Qt
+    from PySide6.QtGui import QFont, QImage, QPainter
+    from .offline import OfflineTranslationProvider
+
+    def drawn(text, direction):
+        image = QImage(640, 80, QImage.Format_RGB888)
+        image.fill(Qt.black)
+        painter = QPainter(image)
+        font = QFont('Segoe UI')
+        font.setPixelSize(28)
+        painter.setFont(font)
+        painter.setPen(Qt.white)
+        painter.setLayoutDirection(direction)
+        painter.drawText(QRect(20, 0, 600, 80), Qt.AlignLeft | Qt.AlignVCenter, text)
+        painter.end()
+        return np.frombuffer(image.constBits(), np.uint8).reshape(80, image.bytesPerLine())[:, :1920].reshape(80, 640, 3).copy()
+
+    async def english(text):
+        provider = OfflineTranslationProvider('ar')
+        try:
+            return await provider.translate(text)
+        finally:
+            await provider.close()
+
+    latin, arabic = LatinReader(), ArabicReader()
+    line = ' '.join(word.text for found in latin.lines(drawn('Meet me at the bridge at 7:45', Qt.LeftToRight), 1.0) for word in found.words)
+    script = ' '.join(block.text for block in arabic.read(drawn('عليك العثور على المفتاح', Qt.RightToLeft)))
+    result = asyncio.run(english(script)) if script else ''
+    engines = {'onnxruntime' if network.session is not None else 'opencv'
+               for network in (latin.finder.network, latin.network, arabic.arabic, arabic.latin)}
+    return {'success': line == 'Meet me at the bridge at 7:45' and 'المفتاح' in script and 'key' in result.lower(),
+            'engine': '+'.join(sorted(engines)), 'english_line': line, 'arabic_line': script, 'translated': result}
+
+
 def _alphabet(name):
     return [''] + (DATA / name).read_text(encoding='utf-8').split('\n') + [' ']
+
+
+def _whole_rows(pieces):
+    """Join pieces of one line: the finder sometimes stops at a word space."""
+    rows = []
+    for piece in sorted(pieces, key=lambda r: r.x):
+        for index, row in enumerate(rows):
+            low, high = sorted((row.h, piece.h))
+            shared = min(row.bottom, piece.bottom) - max(row.y, piece.y)
+            # Column gaps and separate labels are far wider than a word space.
+            # A word without tall letters ("me") is less than half as high, but
+            # centred on its row, unlike a small label beside a large number.
+            centred = abs(row.y + row.bottom - piece.y - piece.bottom) < .5 * low
+            level = shared > .6 * low and high < 1.9 * low or centred and high < 2.6 * low
+            if level and -low < piece.x - row.right < .4 * high:
+                top, bottom = min(row.y, piece.y), max(row.bottom, piece.bottom)
+                rows[index] = Rect(row.x, top, max(row.right, piece.right) - row.x, bottom - top)
+                break
+        else:
+            rows.append(piece)
+    return rows
 
 
 class LineFinder:
@@ -122,7 +182,7 @@ class LineFinder:
             bottom = min(height, round((y + box_h + grow) * height / h))
             if right - left >= 8 and bottom - top >= 6:
                 lines.append(Rect(left, top, right - left, bottom - top))
-        return sorted(lines, key=lambda r: (r.y, r.x))
+        return sorted(_whole_rows(lines), key=lambda r: (r.y, r.x))
 
 
 def line_tensor(image):
