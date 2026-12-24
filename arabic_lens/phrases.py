@@ -106,7 +106,8 @@ PHRASES = {
 
 KEY = (r"\[[^\]]{1,12}\]|[A-Z0-9@©®○◯△□×+]{1,2}|[LR][123BT]|[LRM]MB|F1[0-2]"
        r"|(?i:space(?:\s?bar)?|shift|ctrl|alt|tab|enter|esc(?:ape)?|start)")
-PROMPT = re.compile(r"\s*((?i:press and hold|hold down|hold|press|tap))\s+(?:(" + KEY + r")\s+)?(?i:to)\s+([A-Za-z][A-Za-z' ]*?)\s*([.!]?)\s*")
+KEYS = '(?:' + KEY + r')(?:\s*(?:/|\+|(?i:or|and))\s*(?:' + KEY + '))*'
+PROMPT = re.compile(r"\s*((?i:press and hold|hold down|hold|press|tap))\s+(?:(" + KEYS + r")\s+)?(?i:to)\s+([A-Za-z][A-Za-z' ]*?)\s*([.!]?)\s*")
 VERBS = {'press': 'اضغط', 'tap': 'انقر', 'hold': 'اضغط مطولاً', 'hold down': 'اضغط مطولاً', 'press and hold': 'اضغط مطولاً'}
 STOP = re.compile(r'\s*(.+?)\s*(\.{2,}|[.!?…:]|)\s*', re.S)
 
@@ -122,6 +123,7 @@ def known_phrase(text):
     prompt = PROMPT.fullmatch(text)
     if prompt and (action := ACTIONS.get(_plain(prompt.group(3)))):
         key = f' على {prompt.group(2)}' if prompt.group(2) else ''
+        key = re.sub(r'\s+and\s+', ' و', re.sub(r'\s+or\s+', ' أو ', key, flags=re.I), flags=re.I)
         return VERBS[_plain(prompt.group(1))] + key + ' ' + action + prompt.group(4)
     phrase = STOP.fullmatch(text)
     arabic = phrase and PHRASES.get(_plain(phrase.group(1)))
@@ -153,7 +155,7 @@ PLAINER = [
     (re.compile(r'\b((?i:the|your|any|some|more|all|their|our|this|that|of|for|new|rare|epic)) loot\b(?! (?:the|a|box))'), r'\1 spoils'),
     (re.compile(r'\b[Ww]ith ((?:your|the|a|an) [a-z]+(?: [a-z]+)?) equipped\b'), r'After equipping \1'),
     (re.compile(r'(?<!and )\b[Hh]old(?= (?:F1?\d|[A-Z0-9\ue000-\ue007]{1,2}|SHIFT|CTRL|ALT|TAB|SPACE|ESC|LMB|RMB|[LR][123BT]) and [a-z])'), 'Press and hold'),
-    (re.compile(r'\bby holding(?= (?:F1?\d|[A-Z0-9\ue000-\ue007]{1,2}|SHIFT|CTRL|ALT|TAB|SPACE|ESC|LMB|RMB|[LR][123BT])\b)'), 'by pressing and holding'),
+    (re.compile(r'\bby holding(?= (?:F1?\d|[A-Z0-9\ue000-\ue007]{1,2}|SHIFT|CTRL|ALT|TAB|SPACE|ESC|LMB|RMB|[LR][123BT](?!\w))'), 'by pressing and holding'),
     (re.compile(r'(?<=[A-Z0-9\ue000-\ue007\]] to aim)(?= (?:while|when|at|before|and)\b|[.!]?$)'), ' the weapon'),
 ]
 

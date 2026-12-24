@@ -32,6 +32,9 @@ class OfflineTranslationProvider:
             # Keep model weights ready between captures without MKL's much
             # larger packed matrix allocation. The model and beam are unchanged.
             os.environ.setdefault('CT2_PACKED_GEMM', '0')
+            # Its helper thread would spin for 200 ms after every sentence,
+            # waiting for more work. A millisecond gives the same speed.
+            os.environ.setdefault('KMP_BLOCKTIME', '1')
             import ctranslate2
             import sentencepiece
             root = Path(__file__).parent / f'data/cpu-{self.source}-{other(self.source)}'

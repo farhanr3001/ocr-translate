@@ -151,7 +151,7 @@ def sentences(text):
     return [part for part in parts if part]
 
 
-HOLD_KEY = re.compile(r'^(\W*)Hold(\s+(?:down\s+)?(?:(?:[A-Z0-9@©®○◯△□×+]{1,2}|[LR][123BT]|[LRM]MB|(?i:space|spacebar|shift|ctrl|alt|tab|enter)'
+HOLD_KEY = re.compile(r'^(\W*)Hold(\s+(?:down\s+)?(?:(?:[A-Z0-9@©®○◯△□×+\ue000-\ue007]{1,2}|[LR][123BT]|[LRM]MB|(?i:space|spacebar|shift|ctrl|alt|tab|enter)'
                       r'|\[[^\]]{1,12}\]|(?i:(?:left|right|middle)\s+(?:mouse(?:\s+button)?|click|stick|trigger|bumper)))\s+)?to\s+[A-Za-z])')
 
 

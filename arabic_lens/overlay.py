@@ -1,8 +1,11 @@
 import html
 import math
 from PySide6.QtCore import Qt, QRect, QRectF, QPoint, QTimer, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QPainter, QPen, QTextDocument, QFont, QTextOption, QCursor, QFontMetricsF
+from PySide6.QtCore import QSizeF
+from PySide6.QtGui import (QColor, QPainter, QPainterPath, QPen, QTextDocument, QFont, QTextOption, QCursor, QFontMetricsF,
+                           QImage, QPyTextObject, QTextCharFormat, QTextFormat)
 from PySide6.QtWidgets import QWidget, QApplication
+from .icons import MARKS, plain
 from .languages import is_arabic
 from .models import Rect, neighboring_line_pitch
 from .windows import exclude_capture, physical_monitors
@@ -54,10 +57,84 @@ def place_overlay(source, width, height, screen, occupied, preference="Below"):
     return Rect(x, min(max(screen.y + margin, below.y), screen.bottom - height - margin), width, height)
 
 
+class InlineIcons(QPyTextObject):
+    """Icons cut out of the screen, standing in the text like a word.
+
+    The document asks for their size whenever it is laid out, so they follow
+    every change of the type size, wrap with the words and take part in the
+    right-to-left order.
+    """
+    KIND, WHICH = QTextFormat.UserObject + 1, QTextFormat.UserProperty + 1
+
+    def __init__(self, icons, background):
+        super().__init__()
+        self.hidden = False  # The shadow is a second pass over the text only.
+        self.images = [(icon, *self._readable(icon.picture, QColor(background))) for icon in icons]
+
+    @staticmethod
+    def _readable(picture, background):
+        """The picture without its scenery or, where that would leave a dark
+        drawing on our dark background, with the surface it was drawn on."""
+        height, width = picture.shape[:2]
+        image = QImage(picture.data, width, height, picture.strides[0], QImage.Format_ARGB32).copy()
+        shade = lambda b, g, r: .114 * b + .587 * g + .299 * r
+        alpha = picture[:, :, 3] > 128
+        light = shade(*(picture[:, :, i][alpha].astype(float) for i in range(3)))
+        behind = shade(background.blue(), background.green(), background.red())
+        clear = light.size and (abs(light - behind) > 70).mean() >= .15
+        return image if clear else image.convertToFormat(QImage.Format_RGB32), not clear
+
+    def place(self, document):
+        """Put an object where the text has an icon's mark."""
+        for index, mark in enumerate(MARKS):
+            cursor = document.find(mark)
+            while not cursor.isNull():
+                kind = QTextCharFormat()
+                if index < len(self.images):
+                    kind.setObjectType(self.KIND)
+                    kind.setProperty(self.WHICH, index)
+                    cursor.insertText('\ufffc', kind)
+                else:
+                    cursor.removeSelectedText()
+                cursor = document.find(mark)
+
+    def intrinsicSize(self, document, position, kind):
+        # Room on the baseline for the height of a capital only: a row with an
+        # icon is then no higher than its neighbours and keeps their type size.
+        height, wide = self._drawn(document, kind)
+        return QSizeF(wide, QFontMetricsF(document.defaultFont()).capHeight())
+
+    def _drawn(self, document, kind):
+        """(height, width) beside these letters: as large as on the screen, but
+        never reaching into the next row."""
+        icon, image, _ = self.images[kind.intProperty(self.WHICH)]
+        metrics = QFontMetricsF(document.defaultFont())
+        height = min(metrics.capHeight() * icon.size, metrics.height() * .98)
+        return height, height * image.width() / image.height()
+
+    def drawObject(self, painter, rect, document, position, kind):
+        if self.hidden:
+            return
+        _, image, framed = self.images[kind.intProperty(self.WHICH)]
+        height, _ = self._drawn(document, kind)
+        rect = QRectF(rect.x(), rect.center().y() - height / 2, rect.width(), height)
+        painter.save()
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        if framed:
+            path = QPainterPath()
+            path.addRoundedRect(rect, rect.height() * .15, rect.height() * .15)
+            painter.setClipPath(path)
+        painter.drawImage(rect, image)
+        painter.restore()
+
+
 class ArabicSurface(QWidget):
-    def __init__(self, appearance, text, floating=False, rtl=True):
+    def __init__(self, appearance, text, floating=False, rtl=True, icons=()):
         super().__init__()
         self.rtl = rtl  # False for English shown over Arabic.
+        self.icons = InlineIcons(icons, appearance.background_color) if icons else None
+        text = text if icons else plain(text)
+        self.overhang = (0, 0)  # How far covered icons stand out above and below the covered words.
         self.appearance, self.text = appearance, text
         if floating:
             self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
@@ -69,6 +146,8 @@ class ArabicSurface(QWidget):
         self.compact_line = False
         self.single_source_row = self.paragraph = False
         self.document.setDocumentMargin(0)
+        if self.icons:
+            self.document.documentLayout().registerHandler(InlineIcons.KIND, self.icons)
         self.refresh()
 
     def refresh(self):
@@ -82,6 +161,8 @@ class ArabicSurface(QWidget):
         self.document.setDefaultTextOption(option)
         from .formatting import display_values
         self.document.setPlainText(display_values(self.text) if self.rtl else self.text)
+        if self.icons:
+            self.icons.place(self.document)
         self.document.setTextWidth(max(100, a.max_width - a.padding * 2))
         ideal = max(140, min(a.max_width - a.padding * 2, self.document.idealWidth()))
         self.document.setTextWidth(ideal)
@@ -169,7 +250,7 @@ class ArabicSurface(QWidget):
         """A wrapped source paragraph: same type size as its own lines, using
         spare width so the Arabic needs no more lines than the English."""
         from dataclasses import replace
-        self.fit_margin = 2
+        self.fit_margin = 2 + self.overhang[0]
         padding = 0  # Lines of Arabic at the source size already fill the box.
         self.appearance = replace(self.appearance, padding=padding, radius=self._covering_radius())
         font = self.document.defaultFont()
@@ -178,7 +259,7 @@ class ArabicSurface(QWidget):
         option = self.document.defaultTextOption()
         option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.document.setDefaultTextOption(option)
-        box = source.h + self.fit_margin * 2
+        box = source.h + 4 + sum(self.overhang)
         extra = min(60, max(0, max_extra))  # Stay close to the paragraph's own width.
         widths = [source.w, source.w + extra // 2, source.w + extra]
         for width in widths:
@@ -212,7 +293,7 @@ class ArabicSurface(QWidget):
         else:
             self.document.setTextWidth(max(source.w, self.document.idealWidth() + 1))
         width = round(self.document.textWidth()) + padding * 2
-        height = max(source.h + self.fit_margin * 2, round(self.document.size().height()) + padding * 2)
+        height = max(source.h + (self.fit_margin + max(self.overhang)) * 2, round(self.document.size().height()) + padding * 2)
         self.setFixedSize(max(width, source.w + self.fit_margin * 2), height)
         self.source_box_height = source.h + self.fit_margin * 2
         self.single_line = True
@@ -233,7 +314,8 @@ class ArabicSurface(QWidget):
         self.appearance = replace(self.appearance, padding=0,
                                   radius=min(self.appearance.radius, 2))
         font = self.document.defaultFont()
-        font.setPixelSize(min(line_font, max(8, source.h)))
+        # (A row's own height says less when it has icons; its neighbours' does.)
+        font.setPixelSize(line_font if self.icons else min(line_font, max(8, source.h)))
         self.document.setDefaultFont(font)
         option = self.document.defaultTextOption()
         option.setWrapMode(QTextOption.NoWrap)
@@ -369,17 +451,21 @@ class ArabicSurface(QWidget):
             p.translate(dx, dy)
             self.document.documentLayout().draw(p, ctx)
             p.restore()
+        if self.icons:
+            self.icons.hidden = True
         if a.shadow:
             draw("#a0000000", 1, 2)
         if a.outline:
             for x, y in ((-a.outline, 0), (a.outline, 0), (0, -a.outline), (0, a.outline)):
                 draw("#0b0e13", x, y)
+        if self.icons:
+            self.icons.hidden = False
         draw(a.text_color)
 
 
 class TranslationOverlay(ArabicSurface):
-    def __init__(self, appearance, text, rtl=True):
-        super().__init__(appearance, text, floating=True, rtl=rtl)
+    def __init__(self, appearance, text, rtl=True, icons=()):
+        super().__init__(appearance, text, floating=True, rtl=rtl, icons=icons)
         # Ordinary translations are retired by source tracking, never by age.
         # The timer is reserved for short failure/status notices.
         self.notice = False
@@ -528,6 +614,16 @@ class OverlayManager:
         for result in list(self.results.values()):
             self.show(result, restyle=True)
 
+    @staticmethod
+    def _overhang(icons, source, avoid, line, scale):
+        """How far a box must reach out to cover its icons as well. Not towards
+        a neighbouring row: that one needs the room for its own type size."""
+        beside = [r for r in avoid if r.x < source.right and source.x < r.right]
+        above = any(-2 <= source.y - r.bottom < line for r in beside)
+        below = any(-2 <= r.y - source.bottom < line for r in beside)
+        return (0 if above else math.ceil(max(icon.above for icon in icons) / scale),
+                0 if below else math.ceil(max(icon.below for icon in icons) / scale))
+
     def show(self, result, restyle=False):
         if result.id in self.dismissed:
             return
@@ -564,7 +660,7 @@ class OverlayManager:
         # into the free space on the left of an Arabic one: the same layout,
         # computed on mirrored rectangles.
         overlay = TranslationOverlay(a, result.arabic,
-            rtl=is_arabic(result.arabic) if result.notice else not is_arabic(result.source))
+            rtl=is_arabic(result.arabic) if result.notice else not is_arabic(result.source), icons=result.icons)
         side = (lambda r: r) if overlay.rtl else (lambda r: Rect(-r.right, r.y, r.w, r.h))
         overlay.notice = result.notice
         if a.position == 'Replace' and not overlay.capture_excluded:
@@ -591,6 +687,8 @@ class OverlayManager:
             room = right_limit - source.right if right_limit is not None else 160
             scale = max(.5, screen.devicePixelRatio())
             line = round(result.line_height / scale)
+            if result.icons:
+                overlay.overhang = self._overhang(result.icons, source, avoid, line, scale)
             pitch = math.floor(result.line_pitch / scale)
             if not pitch and line:
                 pitch = math.floor(neighboring_line_pitch(result.rect, self.source_rects.values()) / scale)
@@ -851,7 +949,7 @@ class OverlayInteraction(QWidget):
             self.follow_overlay()
             self.update()
         elif copy.contains(event.position().toPoint()):
-            QApplication.clipboard().setText(self.overlay.text)
+            QApplication.clipboard().setText(plain(self.overlay.text))
             self.copied = True
             self.update()
             QTimer.singleShot(900, self.reset_copy_feedback)

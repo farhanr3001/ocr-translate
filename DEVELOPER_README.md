@@ -51,6 +51,8 @@ EVIDENCE_PLACEHOLDER
 
 **Pictures read as letters.** `bundled_reader.without_marker` drops a checkbox read as the "O" of "O PROCEED TO SECOND TARGET"; `scrap` drops a lone letter or a sliver of a word from the moving-scenery reader.
 
+**Pictures inside a sentence** (`icons.py`). "Press [d-pad] to use Binocular Mode" keeps the picture itself, cut from the screen, at its place in the Arabic sentence. `find_icons` runs after either reader and looks only where a row has room for a picture or a doubtful word, using the word positions the reader reported. A block's text stays plain and `TextBlock.icons` travels beside it; the marks U+E000 to U+E007 stand for the icons only while blocks are joined and translated, and in the cache key. The model sees `X1`, `X2`; a translation that loses or doubles one is tried again, then made from the pieces on both sides. `InlineIcons` in `overlay.py` draws the pictures on the text line without making the row taller. An icon before a label or a new sentence stays uncovered on the screen; only one that begins a wrapped row is carried. When the finder is unsure it returns the very same line object, which is the behaviour without icons: keep it that way, because a wrong picture is worse than none. Pixels must never reach the cache, history, settings or log. The Arabic reader reports no word positions, so Arabic to English has no icons.
+
 **See-through background.** The default `background_opacity` is 95 (was 78) and corners never cut into the covered text (`_covering_radius`). Settings schema 10 raises only an untouched 78.
 
 **Testing without the desktop.** `QTest.qWait` holds Python's global lock and starves the engine thread; `tests/conftest.py` replaces it, which cut the suite from 137 s to about 30 s. Do not measure timings with the original.
@@ -350,6 +352,7 @@ UI / tray / global shortcut
 | `screen_changes.py` | Windows' own reports of when and where the screen changed |
 | `languages.py` | Direction, fixed interface words, sentence splitting |
 | `phrases.py` | Settled Arabic for button prompts and stock phrases |
+| `icons.py` | Button, key and emoji pictures inside sentences: finding them, their marks and their place in the translation |
 | `layout.py`, `text.py`, `formatting.py` | Containers/cells/paragraphs, normalization/filtering, formatting and values |
 | `translation.py`, `offline.py` | Provider abstraction, optional remote providers, de-duplication/cache service, active local model and batching |
 | `storage.py` | SQLite cache/history, memory cache, seed packs, limits and pruning |
@@ -442,6 +445,7 @@ Under a restricted execution token, native capture tests may fail with `Screen c
 | Tests | What to protect |
 | --- | --- |
 | `test_core.py`, `test_translation_cleanup.py`, `test_document_layout_and_tracking.py` | Normalization, entities, numeric integrity, paragraphs/lists and tracking |
+| `test_inline_icons.py` | Pictures found at their place, letters never taken for pictures, icons kept through translation, wrapped rows, sliding labels and drawing |
 | `test_ocr_coverage.py`, `test_desktop_coverage.py`, `test_cell_layout.py` | Native fixture coverage, complementary passes, paragraphs vs cells, fragments, labels and numeric/icon noise |
 | `test_engine_integration.py`, `test_multi_region.py`, `test_watch_isolation.py` | Independent zones, changed crops, stale tasks, unchanged block retention and bounded processing |
 | `test_watch_video_replay.py` | Recording-driven change detection and navigation retention; inspect where OCR is stubbed |

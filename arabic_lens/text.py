@@ -46,8 +46,8 @@ def clean_source_text(text):
     def clean_line(line):
         head = re.match(r'^\s*[•●▪·*\-–]\s+(?=\S)', line)
         start = head.end() if head else 0
-        body = re.sub(r'(?:(?<=\s)|^)[•●▪■□◆◇★☆♦♥❤✓✔✗✘™®©°¤§¶†‡※◎○◉⬤�]+(?=\s|$)', ' ', line[start:])
-        body = re.sub('[\U0001F000-\U0001FAFF☀-➿️‍]+', ' ', body)
+        body = re.sub(r'(?:(?<=\s)|^)[•●▪■□▣◆◇★☆♦♥❤✓✔✗✘™®©°¤§¶†‡※◎○◉⬤�]+(?=\s|$)', ' ', line[start:])
+        body = re.sub('[\U0001F000-\U0001FAFF☀-➿①-⓿️‍]+', ' ', body)
         return line[:start] + re.sub(r'[ \t]{2,}', ' ', body).strip(' \t')
     return '\n'.join(clean_line(line) for line in text.split('\n'))
 
@@ -90,6 +90,7 @@ def repair_reading(text):
     # A key and the "to" after it: "Press Fto open the door".
     text = re.sub(r'\b(Press|Hold|Tap|Hit|PRESS|HOLD|TAP|HIT) ([A-Z0-9])([Tt][Oo])\b', r'\1 \2 \3', text)
     text = re.sub(r"(?<![\w'’])l(?= [a-z]{2})", 'I', text)
+    text = re.sub(r'(?<=\b[Tt]o )1[0o]{2}k(?= (?:at|around|for|inside|behind)\b)', 'look', text)  # "to look at"
     if len(text.split()) < 3:
         return text
     text = re.sub(r"\b[Il][a-z]{2,15}\b", _capital_i, text)
@@ -119,6 +120,10 @@ def label_key(text):
 READOUT = re.compile(r'\W*x?\d[\d.,:/]*\s*(?:m|km|cm|mm|m/s|km/h|mph|kph|kmh|kg|g|lbs?|ft|yd|s|ms|hp|xp|mp|fps|ping|°[cf]?|x)?\W*', re.IGNORECASE)
 
 
+# The lettering of a key drawn beside a label ("Rhett [CTRL]") is no word.
+KEY_NAME = re.compile(r'\W*(?:CTRL|CTR|SHIFT|ALT|TAB|ESC|Esc|LMB|RMB|MMB|F1[0-2]|F\d|[LR][123BT])\W*')
+
+
 class TextFilterService:
     def __init__(self, settings):
         self.settings = settings
@@ -134,6 +139,8 @@ class TextFilterService:
         if not letters or len(letters) / max(1, len(re.sub(r"\s", "", lexical))) < 0.5:
             return "not English / noisy text"
         words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text)
+        if KEY_NAME.fullmatch(text):
+            return 'key name'
         if re.fullmatch(r'\s*\d[\d.,]*\s*[kmb]\s*',text,re.IGNORECASE) or READOUT.fullmatch(text):
             return 'numeric value'
         if re.fullmatch(r'(?:[lLIi1zg68sS]|LO)[oO0]{1,2}|[oO]{2,4}', re.sub(r'[\s.,\-–|]', '', text)) and not re.fullmatch(r'\W*Zoo\W*|\W*[Ss]o\W*|\W*[Ll]o\W*', text):
@@ -300,6 +307,7 @@ def _same_arabic_column(block, line):
 
 def group_lines(lines, area_width=None):
     """Join vertically adjacent lines in the same column, never individual words."""
+    from .icons import joined
     blocks = []
     widths = column_widths(lines)
     for line in sorted(lines, key=lambda b: (b.rect.y, b.rect.x)):
@@ -344,7 +352,7 @@ def group_lines(lines, area_width=None):
                 break
         if best:
             best.standalone = False
-            best.text += " " + line.text
+            best.text, best.icons = joined(best, line)
             best.rect = best.rect.union(line.rect)
             best._line_height = line.rect.h
             best._last_line = line
@@ -352,7 +360,7 @@ def group_lines(lines, area_width=None):
             if best.confidence is not None and line.confidence is not None:
                 best.confidence = min(best.confidence, line.confidence)
         else:
-            block = TextBlock(line.text, line.rect, line.confidence, line.standalone, line.container)
+            block = TextBlock(line.text, line.rect, line.confidence, line.standalone, line.container, icons=line.icons)
             block._last_line = line
             block._lines = [line]
             blocks.append(block)
