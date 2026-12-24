@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 import httpx
 from .config import protect_secret
 from .icons import MARK
+from .phrases import clock, settled_words
 from .languages import arabic_label, is_arabic, label, letters_of, other, plain_instruction, source_of
 
 
@@ -95,7 +96,7 @@ class HttpTranslationProvider:
 # in which the model rewrites the first one.
 STAND_INS = ('X{0}', 'F{0}')
 # After these the sentence is not finished without the icon that follows.
-NEEDS_ICON = re.compile(r'(?:^|\s)(?:press|hold|tap|use|push|click|hit|move|with|to|the|a|an|of|by|and|or|on|for|from|in|at|your'
+NEEDS_ICON = re.compile(r'(?:^|\s)(?:press(?:ing)?|hold(?:ing)?|tap(?:ping)?|us(?:e|ing)|push(?:ing)?|click(?:ing)?|hit|move|with|to|the|a|an|of|by|and|or|on|for|from|in|at|your'
                         r'|اضغط|استخدم|انقر|حرك|على|إلى|في|من|مع|عن|أو|و|زر|مفتاح)$', re.IGNORECASE)
 ENDING_ICONS = re.compile(r'^(.*\w.*?)\s*((?:' + MARK.pattern + r'\s*)+)([.!?…؟]*)$', re.DOTALL)
 STARTING_ICONS = re.compile(r'^((?:' + MARK.pattern + r'\s*)+)(.*\w.*)$', re.DOTALL)
@@ -209,7 +210,7 @@ class TranslationService:
                  'API':'واجهة برمجة التطبيقات', 'FPS':'إطارات في الثانية'}
         if text.strip() in terms:
             return terms[text.strip()]
-        known = arabic_label(text)
+        known = arabic_label(text) or clock(text)
         if known:
             return known
         if MARK.search(text):
@@ -233,7 +234,7 @@ class TranslationService:
         body, keep = prepare_chat(body, chat=bool(speaker))
         if not has_translatable_words(body):
             return bullet + body  # Only emotes/acronyms/links: nothing to translate.
-        translated = clean_translation(await self._provider_translate(plain_instruction(body), keep))
+        translated = settled_words(clean_translation(await self._provider_translate(plain_instruction(body), keep)))
         restored = restore_values(body, translated)
         if restored is not None:
             return bullet + restored

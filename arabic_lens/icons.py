@@ -43,7 +43,8 @@ class Icon:
     rect: Rect  # Where it was cut out, in the coordinates of its text block.
     picture: np.ndarray  # BGRA; alpha is 0 on the scenery around it.
     size: float  # Its height, measured in capital letters of its own line.
-    over: int = 0  # How far it reaches above or below the words beside it.
+    above: int = 0  # How far it reaches out of its text block at the top
+    below: int = 0  # and at the bottom.
 
 
 # ---------------------------------------------------------------- text and place
@@ -98,9 +99,12 @@ def plain(text):
 
 def joined(first, second, space=' '):
     """(text, icons) of two pieces of one text, each with .text and .icons."""
-    before = _letters(first.text)
-    return first.text + space + second.text, first.icons + tuple(
-        replace(icon, place=icon.place + before) for icon in second.icons)
+    if not first.icons and not second.icons:
+        return first.text + space + second.text, ()
+    before, under = _letters(first.text), second.rect.y >= first.rect.bottom - .5 * second.rect.h
+    return first.text + space + second.text, tuple(
+        replace(icon, below=0) if under else icon for icon in first.icons) + tuple(
+        replace(icon, place=icon.place + before, above=0 if under else icon.above) for icon in second.icons)
 
 
 def shifted(icons, dx, dy):
@@ -141,8 +145,13 @@ def _apart(region, rows):
     return np.abs(region - ground).max(axis=2), uneven
 
 
-def _chroma(pixels):
-    return float(np.median(np.ptp(pixels, axis=1))) if len(pixels) else 0.0
+def _chroma(region, where):
+    """How colourful the ink is. The coloured edges of smoothed Windows
+    lettering cancel out over three pixels."""
+    if not where.any():
+        return 0.0
+    even = cv2.blur(region.astype(np.float32), (3, 1))
+    return float(np.median(np.ptp(even[where], axis=1)))
 
 
 def _cut(image, x0, y0, x1, y1):
@@ -170,7 +179,7 @@ def _measure(image, words):
         if not rows:
             continue
         contrasts.append(contrast)
-        tints.append(_chroma(region[apart > contrast * .7]))
+        tints.append(_chroma(region, apart > contrast * .7))
         if is_arabic(word.text):
             # Arabic has no capitals: most of the word's own height stands for one.
             tops.append(y0 + min(a for a, _ in rows)); bases.append(y0 + max(b for _, b in rows))
@@ -237,10 +246,9 @@ def _blobs(image, kind, left, right, most_uneven=1.0):
         x, y = min(p[0] for p in group), min(p[1] for p in group)
         w, h = max(p[0] + p[2] for p in group) - x, max(p[1] + p[3] for p in group) - y
         own = np.isin(labels[y:y + h, x:x + w], [p[4] for p in group])
-        inked = region[y:y + h, x:x + w][own]
         blobs.append(_Blob(Rect(x0 + x, y0 + y, w, h), max(p[2] * p[3] for p in group) / (w * h), own,
                            apart[y:y + h, x:x + w], limit,
-                           not kind.tinted and uneven < kind.contrast * .1 and _chroma(inked) > 70))
+                           not kind.tinted and uneven < kind.contrast * .1 and _chroma(region[y:y + h, x:x + w], own) > 70))
 
     def continues(blob, gap):
         return gap <= max(2, cap * .18) and blob.rect.h < cap * 1.18
@@ -300,14 +308,19 @@ def _pictorial(blob, kind, read=()):
         if framed and all(re.search(r'[OoCcDQ0()\[\]{}|]', text) for text in letters):
             return True
         height = cap * max(map(_reading_height, letters))
+        if disc and all(re.search(r'[\[\]{}|]', text) for text in letters):
+            return True  # No printed bracket is that full: the side of a key.
         if r.h < cap * .92:
             return False  # Low like the word "a", which heavy type fills as well.
+        slack = 1 if blob.limit > max(24, kind.contrast * .3) else .5  # Noise adds to the letters.
         # Heavy type at a small size is as solid as a button: only a drawing
         # that stands taller than the letter it was taken for is one.
-        return (solid or disc) and r.h > height * 1.1 + 1 or blob.whole >= .85 and r.h > height * 1.18 + 1
+        return (solid or disc) and r.h > height * 1.1 + slack or blob.whole >= .85 and r.h > height * 1.18 + 1
     if r.h <= cap * 1.15:
         # Anything else may be a short word that nobody read.
-        return framed or disc or solid and r.w <= cap * 1.3
+        if r.h < cap * .92 and not blob.coloured:
+            return False
+        return framed or (solid or disc) and .85 * r.h <= r.w <= cap * 1.3
     if blob.coloured and blob.whole >= .3 and .7 <= r.w / r.h <= 1.4:
         return True  # An emoji of several parts.
     return framed or blob.whole >= .85 or blob.whole >= .5 and fill >= .5 and r.w >= cap * .9
@@ -375,8 +388,8 @@ def _between(image, kind, words, start, stop):
 
 
 def _after(image, kind, words, last, moving):
-    """(first word replaced, icons) that end a row: after words[last], or after
-    one of the doubtful words behind it. None when there are none."""
+    """(first word replaced, icons, full stop) that end a row: after words[last]
+    or after one of the doubtful words behind it. None when there are none."""
     cap = kind.cap
     for start in range(last, len(words)):
         misread = words[start + 1:]
@@ -398,11 +411,12 @@ def _after(image, kind, words, last, moving):
                 return None  # Grows out of the word: a selection or a highlight.
             near.append(blob)
             edge = blob.rect.right
+        stop = None
         if len(near) > 1 and max(near[-1].rect.w, near[-1].rect.h) < cap * .4 and abs(near[-1].rect.bottom - kind.base) < cap * .2:
-            near.pop()  # The full stop.
+            stop = near.pop().rect
         if (near and all(_pictorial(blob, kind, _within(blob, misread)) for blob in near)
                 and sum(len(_within(blob, misread)) for blob in near) == len(misread)):
-            return start + 1, near
+            return start + 1, near, stop
     return None
 
 
@@ -429,8 +443,9 @@ def _before(image, kind, words, first):
     return None
 
 
-def _wrapped(lines, word, left):
-    """Whether a row that starts at `left` goes on with the sentence above it.
+def _wrapped(lines, word):
+    """Whether a row that begins with room for a picture before this word goes
+    on with the sentence above it.
 
     A picture before a label or a new sentence stays where it is, uncovered:
     only inside a sentence does it have to move with the words."""
@@ -440,7 +455,7 @@ def _wrapped(lines, word, left):
     for row in _rows(lines):  # (A row with an icon may still be in two pieces.)
         first, last = lines[row[0]], lines[row[-1]]
         height = min(first.rect.h, last.rect.h)
-        if (0 <= r.y - first.rect.y - .6 * height < 2.2 * r.h and abs(first.rect.x - left) < 1.5 * r.h
+        if (0 <= r.y - first.rect.y - .6 * height < 2.2 * r.h and .5 * r.h < r.x - first.rect.x < 4 * r.h
                 and last.rect.right > r.right and max(height, r.h) < 1.6 * min(height, r.h)
                 and not re.search('[.!?:…]$', last.text.strip())):
             return True
@@ -565,7 +580,7 @@ def _row_icons(image, lines, words, moving):
     def gap(a, b):
         return words[b].rect.x - words[a].rect.right
     spans = [(a, b) for a, b in zip(solid, solid[1:]) if b - a > 1 or gap(a, b) > .7 * height]
-    if moving and not spans and solid[-1] == len(words) - 1:
+    if moving and not spans and solid[-1] == len(words) - 1 and not _wrapped(lines, words[solid[0]]):
         return []
     places, kind = {}, None  # places: word index -> (first word after them, icons)
     while spans:
@@ -593,24 +608,24 @@ def _row_icons(image, lines, words, moving):
         texts = [words[i] for i in chain]
         if not _sentence(texts):
             continue
-        inner = {a: places[a] for a in chain if a in places}
+        inner, stop = {a: places[a] for a in chain if a in places}, None
         if chain[-1] == solid[-1]:
             kind = kind or _measure(image, texts[::-1])
             ending = kind and _after(image, kind, words, chain[-1], moving)
             if ending:
-                inner[ending[0] - 1] = (len(words), ending[1])
-        if chain[0] == solid[0] and words[chain[0]].text[:1].islower():
+                inner[ending[0] - 1], stop = (len(words), ending[1]), ending[2]
+        if chain[0] == solid[0] and _wrapped(lines, words[chain[0]]):
             kind = kind or _measure(image, texts)
             start = kind and _before(image, kind, words, chain[0])
-            if start and _wrapped(lines, words[start[0]], start[1][0].rect.x):
-                inner[-1] = (start[0], start[1])
-        block = _rebuilt(image, kind, lines, words, chain, inner) if inner else None
+            if start:
+                inner[-1] = start
+        block = _rebuilt(image, kind, lines, words, chain, inner, stop) if inner else None
         if block is not None:
             result.append(block)
     return result
 
 
-def _rebuilt(image, kind, lines, words, chain, inner):
+def _rebuilt(image, kind, lines, words, chain, inner, stop=None):
     """(line indexes, one line made of the chain's words and its icons), or None
     if a piece's text was repaired since and no longer matches its words."""
     from .text import clean_source_text, repair_reading
@@ -619,8 +634,8 @@ def _rebuilt(image, kind, lines, words, chain, inner):
     def add(blobs):
         for blob in blobs:
             rect, picture = _picture(image, blob)
-            over = max(0, min(words[i].rect.y for i in chain) - rect.y, rect.bottom - max(words[i].rect.bottom for i in chain))
-            icons.append(Icon(0, rect, picture, rect.h / kind.cap, over))
+            above, below = min(words[i].rect.y for i in chain) - rect.y, rect.bottom - max(words[i].rect.bottom for i in chain)
+            icons.append(Icon(0, rect, picture, rect.h / kind.cap, max(0, above), max(0, below)))
             tokens.append(MARKS[len(icons) - 1])
 
     count = sum(len(blobs) for _, blobs in inner.values())
@@ -643,6 +658,9 @@ def _rebuilt(image, kind, lines, words, chain, inner):
             pieces.append(word.rect)
         if i in inner:
             add(inner[i][1])
+    if stop:
+        tokens.append('.')
+        pieces.append(stop)
     text, icons = unmark(repair_reading(clean_source_text(' '.join(tokens))), icons)
     if len(icons) != count or len(MARK.findall(mark(text, icons))) != count:
         return None  # Not certain where they belong: leave the line as it was.

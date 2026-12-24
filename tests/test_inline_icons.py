@@ -242,7 +242,7 @@ def test_the_picture_is_drawn_inside_the_arabic_line_at_the_size_of_the_type():
 def test_text_without_icons_is_laid_out_exactly_as_before():
     app = QApplication.instance() or QApplication([])
     with_none, without = surface('اضغط لفتح الخريطة', ()), surface('اضغط لفتح الخريطة', ())
-    assert with_none.icons is None and with_none.size() == without.size() and with_none.overhang == 0
+    assert with_none.icons is None and with_none.size() == without.size() and with_none.overhang == (0, 0)
 
 
 def test_a_seen_icon_survives_reads_that_take_it_for_a_letter():

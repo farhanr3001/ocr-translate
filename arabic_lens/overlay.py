@@ -93,24 +93,31 @@ class InlineIcons(QPyTextObject):
                 if index < len(self.images):
                     kind.setObjectType(self.KIND)
                     kind.setProperty(self.WHICH, index)
-                    kind.setVerticalAlignment(QTextCharFormat.AlignMiddle)
                     cursor.insertText('\ufffc', kind)
                 else:
                     cursor.removeSelectedText()
                 cursor = document.find(mark)
 
     def intrinsicSize(self, document, position, kind):
+        # Room on the baseline for the height of a capital only: a row with an
+        # icon is then no higher than its neighbours and keeps their type size.
+        height, wide = self._drawn(document, kind)
+        return QSizeF(wide, QFontMetricsF(document.defaultFont()).capHeight())
+
+    def _drawn(self, document, kind):
+        """(height, width) beside these letters: as large as on the screen, but
+        never reaching into the next row."""
         icon, image, _ = self.images[kind.intProperty(self.WHICH)]
         metrics = QFontMetricsF(document.defaultFont())
-        # As large beside the letters as on the screen, but never pushing the
-        # rows apart.
         height = min(metrics.capHeight() * icon.size, metrics.height() * .98)
-        return QSizeF(height * image.width() / image.height(), height)
+        return height, height * image.width() / image.height()
 
     def drawObject(self, painter, rect, document, position, kind):
         if self.hidden:
             return
         _, image, framed = self.images[kind.intProperty(self.WHICH)]
+        height, _ = self._drawn(document, kind)
+        rect = QRectF(rect.x(), rect.center().y() - height / 2, rect.width(), height)
         painter.save()
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         if framed:
@@ -127,7 +134,7 @@ class ArabicSurface(QWidget):
         self.rtl = rtl  # False for English shown over Arabic.
         self.icons = InlineIcons(icons, appearance.background_color) if icons else None
         text = text if icons else plain(text)
-        self.overhang = 0  # How far covered icons reach beyond the covered words.
+        self.overhang = (0, 0)  # How far covered icons stand out above and below the covered words.
         self.appearance, self.text = appearance, text
         if floating:
             self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
@@ -243,7 +250,7 @@ class ArabicSurface(QWidget):
         """A wrapped source paragraph: same type size as its own lines, using
         spare width so the Arabic needs no more lines than the English."""
         from dataclasses import replace
-        self.fit_margin = 2 + self.overhang
+        self.fit_margin = 2 + self.overhang[0]
         padding = 0  # Lines of Arabic at the source size already fill the box.
         self.appearance = replace(self.appearance, padding=padding, radius=self._covering_radius())
         font = self.document.defaultFont()
@@ -252,7 +259,7 @@ class ArabicSurface(QWidget):
         option = self.document.defaultTextOption()
         option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.document.setDefaultTextOption(option)
-        box = source.h + self.fit_margin * 2
+        box = source.h + 4 + sum(self.overhang)
         extra = min(60, max(0, max_extra))  # Stay close to the paragraph's own width.
         widths = [source.w, source.w + extra // 2, source.w + extra]
         for width in widths:
@@ -286,7 +293,7 @@ class ArabicSurface(QWidget):
         else:
             self.document.setTextWidth(max(source.w, self.document.idealWidth() + 1))
         width = round(self.document.textWidth()) + padding * 2
-        height = max(source.h + (self.fit_margin + self.overhang) * 2, round(self.document.size().height()) + padding * 2)
+        height = max(source.h + (self.fit_margin + max(self.overhang)) * 2, round(self.document.size().height()) + padding * 2)
         self.setFixedSize(max(width, source.w + self.fit_margin * 2), height)
         self.source_box_height = source.h + self.fit_margin * 2
         self.single_line = True
@@ -307,7 +314,8 @@ class ArabicSurface(QWidget):
         self.appearance = replace(self.appearance, padding=0,
                                   radius=min(self.appearance.radius, 2))
         font = self.document.defaultFont()
-        font.setPixelSize(min(line_font, max(8, source.h)))
+        # (A row's own height says less when it has icons; its neighbours' does.)
+        font.setPixelSize(line_font if self.icons else min(line_font, max(8, source.h)))
         self.document.setDefaultFont(font)
         option = self.document.defaultTextOption()
         option.setWrapMode(QTextOption.NoWrap)
@@ -606,6 +614,16 @@ class OverlayManager:
         for result in list(self.results.values()):
             self.show(result, restyle=True)
 
+    @staticmethod
+    def _overhang(icons, source, avoid, line, scale):
+        """How far a box must reach out to cover its icons as well. Not towards
+        a neighbouring row: that one needs the room for its own type size."""
+        beside = [r for r in avoid if r.x < source.right and source.x < r.right]
+        above = any(-2 <= source.y - r.bottom < line for r in beside)
+        below = any(-2 <= r.y - source.bottom < line for r in beside)
+        return (0 if above else math.ceil(max(icon.above for icon in icons) / scale),
+                0 if below else math.ceil(max(icon.below for icon in icons) / scale))
+
     def show(self, result, restyle=False):
         if result.id in self.dismissed:
             return
@@ -669,7 +687,8 @@ class OverlayManager:
             room = right_limit - source.right if right_limit is not None else 160
             scale = max(.5, screen.devicePixelRatio())
             line = round(result.line_height / scale)
-            overlay.overhang = math.ceil(max((icon.over for icon in result.icons), default=0) / scale)
+            if result.icons:
+                overlay.overhang = self._overhang(result.icons, source, avoid, line, scale)
             pitch = math.floor(result.line_pitch / scale)
             if not pitch and line:
                 pitch = math.floor(neighboring_line_pitch(result.rect, self.source_rects.values()) / scale)

@@ -83,6 +83,7 @@ PHRASES = {
     'hold fire': 'أوقفوا إطلاق النار', 'cease fire': 'أوقفوا إطلاق النار', 'open fire': 'أطلقوا النار',
     'take cover': 'احتموا', 'get down': 'انبطحوا', 'fall back': 'تراجعوا', 'move out': 'انطلقوا', 'cover me': 'غطِّني',
     'watch out': 'انتبه', 'look out': 'انتبه', 'watch your back': 'احترس', 'behind you': 'خلفك', 'follow me': 'اتبعني',
+    'hi there': 'مرحبًا', 'hey there': 'مرحبًا', 'hello there': 'مرحبًا', 'journal updated': 'تم تحديث السجل',
     'come on': 'هيا', "let's go": 'هيا بنا', 'hurry up': 'أسرع', 'stay down': 'ابقَ منخفضًا', 'stay back': 'ابتعد',
     'stay here': 'ابقَ هنا', 'wait here': 'انتظر هنا', 'well done': 'أحسنت', 'good job': 'أحسنت', 'nice shot': 'تصويبة رائعة',
     'good luck': 'حظًا موفقًا', 'never mind': 'لا عليك', 'no way': 'مستحيل', 'of course': 'بالطبع', 'you have my word': 'أعدك بذلك',
@@ -117,6 +118,8 @@ def _plain(text):
 
 def known_phrase(text):
     """The settled Arabic of a whole prompt or stock phrase, or None."""
+    if calendar := clock(text):
+        return calendar
     prompt = PROMPT.fullmatch(text)
     if prompt and (action := ACTIONS.get(_plain(prompt.group(3)))):
         key = f' على {prompt.group(2)}' if prompt.group(2) else ''
@@ -125,3 +128,44 @@ def known_phrase(text):
     phrase = STOP.fullmatch(text)
     arabic = phrase and PHRASES.get(_plain(phrase.group(1)))
     return arabic + phrase.group(2).replace('?', '؟') if arabic else None
+
+
+DAYS = {'mon': 'الاثنين', 'tue': 'الثلاثاء', 'wed': 'الأربعاء', 'thu': 'الخميس', 'fri': 'الجمعة', 'sat': 'السبت', 'sun': 'الأحد'}
+CLOCK = re.compile(r"\s*(?:(?i:day)\s+(\d{1,4})\b[\s,.:|-]*)?"
+                   r"(?:((?i:mon|tue|wed|thu|fri|sat|sun))(?i:s?day|nesday|rsday|urday)?\b[\s,.]*(\d{1,2}\b(?!:))?[\s,.|-]*)?"
+                   r"(?:(\d{1,2}:\d{2})(?:\s*([AaPp])\.?[Mm]\b\.?)?)?\s*")
+
+
+def clock(text):
+    """A game's or desktop's calendar line ("Day 4 Thu 11:51 AM"), or None."""
+    found = CLOCK.fullmatch(text)
+    if not found or sum(part is not None for part in found.groups()) < 2:
+        return None  # "Sun" may be the sun, and a bare number needs no words.
+    day, week, date, time, half = found.groups()
+    parts = [day and f'اليوم {day}', week and DAYS[week.lower()] + (f' {date}' if date else ''),
+             time and time + ({'a': ' صباحًا', 'p': ' مساءً'}[half.lower()] if half else '')]
+    return '، '.join(part for part in parts if part)
+
+
+# Words of games that the sentence model knows only in their everyday meaning,
+# said in a way it understands.
+PLAINER = [
+    (re.compile(r'\b(?i:supply|supplies) chest(s?)\b'), r'supplies crate\1'),
+    (re.compile(r'\b((?i:open|unlock|loot|search|find|locked|wooden|hidden|storage|loot))((?: (?:the|a|an|this|that|your|every|each))?) chest(s?)\b'), r'\1\2 crate\3'),
+    (re.compile(r'\b((?i:the|your|any|some|more|all|their|our|this|that|of|for|new|rare|epic)) loot\b(?! (?:the|a|box))'), r'\1 spoils'),
+    (re.compile(r'(?<!and )\b[Hh]old(?= (?:F1?\d|[A-Z0-9\ue000-\ue007]{1,2}|SHIFT|CTRL|ALT|TAB|SPACE|ESC|LMB|RMB|[LR][123BT]) and [a-z])'), 'Press and hold'),
+    (re.compile(r'\bby holding(?= (?:F1?\d|[A-Z0-9\ue000-\ue007]{1,2}|SHIFT|CTRL|ALT|TAB|SPACE|ESC|LMB|RMB|[LR][123BT])\b)'), 'by pressing and holding'),
+    (re.compile(r'(?<=[A-Z0-9\ue000-\ue007\]] to aim)(?= (?:while|when|at|before|and)\b)'), ' the weapon'),
+]
+
+
+def plainer(text):
+    for pattern, words in PLAINER:
+        text = pattern.sub(words, text)
+    return text
+
+
+def settled_words(arabic):
+    """Names of things that the model only spells out."""
+    arabic = re.sub('(?:ال)?بيكاكس الخاص بك', 'معولك', arabic)
+    return re.sub(r'(ال)?بيكاكس\b', r'\1معول', arabic)

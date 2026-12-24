@@ -86,3 +86,20 @@ def test_fixed_phrases_are_clean_arabic():
 def test_no_space_is_left_before_arabic_punctuation():
     from arabic_lens.text import clean_translation
     assert clean_translation('الآن ، أطلق النار. هل فهمت ؟') == 'الآن، أطلق النار. هل فهمت؟'
+
+
+@pytest.mark.parametrize('text, arabic', [('Day 4 Thu 11:51 AM', 'اليوم 4، الخميس، 11:51 صباحًا'), ('Fri. 5', 'الجمعة 5'), ('Sun 7, 2:40 pm', 'الأحد 7، 2:40 مساءً'),
+    ('11:51 AM', '11:51 صباحًا'), ('Wednesday 9:05', 'الأربعاء، 9:05'), ('Sun', None), ('11:51', None), ('Day 4', None), ('Sunny 7:30', None), ('Sat on 5', None)])
+def test_calendar_lines_need_no_model(text, arabic):
+    from arabic_lens.phrases import clock
+    assert clock(text) == arabic
+
+
+@pytest.mark.parametrize('text, plain', [('Check the supply chest now', 'Check the supplies crate now'), ('Open the chest', 'Open the crate'),
+    ('My chest hurts', 'My chest hurts'), ('Share your loot', 'Share your spoils'), ('Loot the body', 'Loot the body'),
+    ('Hold F2 and select the slot', 'Press and hold F2 and select the slot'), ('Hold on and wait', 'Hold on and wait'),
+    ('Press and hold F2 and select it', 'Press and hold F2 and select it'),
+    ('Press CTRL to aim at it', 'Press CTRL to aim the weapon at it'), ('I want to aim at it', 'I want to aim at it')])
+def test_game_words_are_said_plainly(text, plain):
+    from arabic_lens.phrases import plainer
+    assert plainer(text) == plain

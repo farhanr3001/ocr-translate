@@ -90,6 +90,7 @@ def repair_reading(text):
     # A key and the "to" after it: "Press Fto open the door".
     text = re.sub(r'\b(Press|Hold|Tap|Hit|PRESS|HOLD|TAP|HIT) ([A-Z0-9])([Tt][Oo])\b', r'\1 \2 \3', text)
     text = re.sub(r"(?<![\w'’])l(?= [a-z]{2})", 'I', text)
+    text = re.sub(r'(?<=\b[Tt]o )1[0o]{2}k(?= (?:at|around|for|inside|behind)\b)', 'look', text)  # "to look at"
     if len(text.split()) < 3:
         return text
     text = re.sub(r"\b[Il][a-z]{2,15}\b", _capital_i, text)
@@ -119,6 +120,10 @@ def label_key(text):
 READOUT = re.compile(r'\W*x?\d[\d.,:/]*\s*(?:m|km|cm|mm|m/s|km/h|mph|kph|kmh|kg|g|lbs?|ft|yd|s|ms|hp|xp|mp|fps|ping|°[cf]?|x)?\W*', re.IGNORECASE)
 
 
+# The lettering of a key drawn beside a label ("Rhett [CTRL]") is no word.
+KEY_NAME = re.compile(r'\W*(?:CTRL|CTR|SHIFT|ALT|TAB|ESC|Esc|LMB|RMB|MMB|F1[0-2]|F\d|[LR][123BT])\W*')
+
+
 class TextFilterService:
     def __init__(self, settings):
         self.settings = settings
@@ -134,6 +139,8 @@ class TextFilterService:
         if not letters or len(letters) / max(1, len(re.sub(r"\s", "", lexical))) < 0.5:
             return "not English / noisy text"
         words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text)
+        if KEY_NAME.fullmatch(text):
+            return 'key name'
         if re.fullmatch(r'\s*\d[\d.,]*\s*[kmb]\s*',text,re.IGNORECASE) or READOUT.fullmatch(text):
             return 'numeric value'
         if re.fullmatch(r'(?:[lLIi1zg68sS]|LO)[oO0]{1,2}|[oO]{2,4}', re.sub(r'[\s.,\-–|]', '', text)) and not re.fullmatch(r'\W*Zoo\W*|\W*[Ss]o\W*|\W*[Ll]o\W*', text):

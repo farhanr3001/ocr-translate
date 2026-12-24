@@ -157,4 +157,5 @@ HOLD_KEY = re.compile(r'^(\W*)Hold(\s+(?:down\s+)?(?:(?:[A-Z0-9@©®○◯△□
 
 def plain_instruction(text):
     """"Hold E to open" reads to a sentence model like a contract to be held."""
-    return HOLD_KEY.sub(r'\1Press and hold\2', text)
+    from .phrases import plainer
+    return plainer(HOLD_KEY.sub(r'\1Press and hold\2', text))
