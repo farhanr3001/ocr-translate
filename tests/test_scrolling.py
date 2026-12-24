@@ -198,3 +198,28 @@ def test_overlay_is_cut_parked_and_brought_back(monkeypatch):
         assert (window.x(), window.y()) == (x, y) and window.rows is None
     finally:
         manager.clear(immediate=True)
+
+
+def test_a_game_that_keeps_changing_is_not_searched_at_every_change():
+    follower, area = PageFollower(SimpleNamespace()), Rect(0, 0, 1920, 1080)
+    now = time.monotonic()
+    follower.misses[area] = 2, now, False
+    assert follower.hopeful(area)  # It may still be a page that has just begun to scroll.
+    follower.misses[area] = 9, now, False
+    assert not follower.hopeful(area)
+    follower.misses[area] = 9, now - .2, False
+    assert not follower.hopeful(area)
+    follower.misses[area] = 9, now, True  # A page with a video on it may scroll any moment.
+    assert follower.hopeful(area)
+    follower.misses[area] = 9, now - 1.1, False  # Quiet since: a menu opened, say.
+    assert follower.hopeful(area)
+    follower.misses[Rect(0, 0, 900, 700)] = 9, now, False  # A look at a small area costs little.
+    assert follower.hopeful(Rect(0, 0, 900, 700))
+
+
+def test_prints_of_areas_of_different_sizes_do_not_mix():
+    noise = np.random.default_rng(3).integers(0, 255, (400, 700), np.uint8)
+    small, large = noise[:60, :300].copy(), noise.copy()
+    alone = Prints(small).rows.copy(), Prints(large).rows.copy()
+    first, second = Prints(large), Prints(small)
+    assert np.array_equal(first.rows, alone[1]) and np.array_equal(second.rows, alone[0])

@@ -52,6 +52,9 @@ def whole_screen_tiles(bounds, preview_shape):
             yield core, padded, (px0, py0, px1, py1)
 
 
+CARET = 12  # Preview pixels: a blinking text cursor changes no more than this, a scroll far more.
+
+
 def different(current, previous, limit):
     """1 where any channel of two captures differs by more than `limit`, else 0."""
     import cv2
@@ -803,9 +806,10 @@ class Engine(QObject):
                 changed = np.count_nonzero(different(preview, previous_preview, 32)) >= 4
         follower, was_calm = getattr(self, 'follower', None), state.get('calm', True)
         state['calm'] = not changed or local_change
-        if (changed and not first_frame and follower and self.settings.overlay.follow_content
+        if (changed and not first_frame and follower and self.settings.overlay.follow_content and pixels > CARET
                 # (With a video on the page looks are rare; a scroll changes far more than it.)
-                and (follower.due(PageFollower.area(state)) or not local_change and (core is None or was_calm))
+                and (follower.due(PageFollower.area(state)) or not local_change and (core is None or was_calm)
+                     and follower.hopeful(PageFollower.area(state)))
                 and follower.look(PageFollower.area(state), fresh=.01) and 'settled' in state):
             await self._scan_moved_page(state, bounds, core, title, np, hwnd)
             return
@@ -1253,7 +1257,8 @@ class Engine(QObject):
                 if baseline is not None and follower and self.settings.overlay.follow_content:
                     # A scroll first: searching for each text takes far longer.
                     area = PageFollower.area(state)
-                    if follower.due(area) and follower.look(area, fresh=.01) or 'settled' in state:
+                    if (baseline.shape != preview.shape or np.count_nonzero(different(preview, baseline, 12)) > CARET) \
+                            and follower.due(area) and follower.look(area, fresh=.01) or 'settled' in state:
                         continue
                 frame, protected = self._masked(self.capture.capture(bounds).copy(), bounds)
             except OSError:

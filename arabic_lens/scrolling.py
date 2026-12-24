@@ -30,6 +30,7 @@ def gray_of(image):
 class Prints:
     """One number for each row of each column band; equal rows, equal numbers."""
     weights = {}
+    room = np.empty(0, np.float32)  # Reused: allocating it took most of the time.
 
     def __init__(self, gray):
         width = gray.shape[1]
@@ -45,7 +46,11 @@ class Prints:
                 self.weights.clear()
             self.weights[width] = edges, table
         self.edges, table = self.weights[width]
-        self.rows = (gray.astype(np.float32) @ table).T
+        if Prints.room.size < gray.size:
+            Prints.room = np.empty(gray.size, np.float32)
+        numbers = Prints.room[:gray.size].reshape(gray.shape)
+        np.copyto(numbers, gray)
+        self.rows = (numbers @ table).T
 
 
 def movement(before, after):
@@ -315,6 +320,11 @@ class PageFollower:
         # (A page with a video on it may scroll any moment; a game does not.)
         # One look at a whole screen holds everything else up for about 15 ms.
         return now - at >= min((.06 if small else .1 if misses < 12 else .3) if page else (.12 if small else .5), .01 * 2 ** misses)
+
+    def hopeful(self, area):
+        """Whether a sudden large change may be a scroll: not in a full-screen game that kept changing."""
+        misses, at, page = self.misses.get(area, (0, 0, True))
+        return page or misses < 3 or area.w * area.h <= 800_000 or time.monotonic() - at > 1
 
     def look(self, area, fresh=0.0):
         """Compare the area with the last look. True when a page in it moved."""
