@@ -224,7 +224,12 @@ class QuickFollower:
             step, rows = PageFollower.locate(anchor.pixels, here, gray, steps, min(here.h, 40))
             self.cut.discard(key)
             if rows is None:
-                missing.add(key)
+                left = min(here.bottom + page, gray.shape[0]) - max(here.y + page, 0)
+                if left < max(12, here.h // 2):  # Out of view, or nearly: nothing to confirm.
+                    self.engine.anchors.items.pop(key, None)
+                    self.engine.source_lost.emit(key)
+                else:
+                    missing.add(key)
                 continue
             anchor.rect = Rect(r.x, r.y + step, r.w, r.h)
             top, bottom = rows
@@ -308,7 +313,8 @@ class PageFollower:
             return True
         small = area.w * area.h <= 800_000
         # (A page with a video on it may scroll any moment; a game does not.)
-        return now - at >= min((.06 if small else .1) if page else (.12 if small else .4), .01 * 2 ** misses)
+        # One look at a whole screen holds everything else up for about 15 ms.
+        return now - at >= min((.06 if small else .1 if misses < 12 else .3) if page else (.12 if small else .5), .01 * 2 ** misses)
 
     def look(self, area, fresh=0.0):
         """Compare the area with the last look. True when a page in it moved."""

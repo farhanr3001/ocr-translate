@@ -105,6 +105,16 @@ function FileHash([string]$path) {
     try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
     finally { $stream.Dispose(); $hash.Dispose() }
 }
+function Put([string]$from, [string]$to) {
+    # A virus scanner can hold a file for a moment after the app has closed.
+    for ($try = 0; ; $try++) {
+        try {
+            if ($from) { Copy-Item -LiteralPath $from -Destination $to -Force } else { Remove-Item -LiteralPath $to -Force }
+            return
+        } catch { if ($try -ge 40) { throw } }
+        Start-Sleep -Milliseconds 250
+    }
+}
 $job = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'job.json') -Raw | ConvertFrom-Json
 $backup = Join-Path $PSScriptRoot 'backup'
 $touched = [Collections.Generic.List[string]]::new()
@@ -130,8 +140,8 @@ try {
         $source = Join-Path $job.stage $name
         if (Test-Path -LiteralPath $source) {
             New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
-            Copy-Item -LiteralPath $source -Destination $target -Force
-        } else { Remove-Item -LiteralPath $target -Force }
+            Put $source $target
+        } else { Put '' $target }
     }
     $reopened = Start-Process -FilePath (Join-Path $installed 'ArabicLens.exe') -ArgumentList @('--data-dir', ('"' + $job.data + '"')) -WindowStyle Hidden -PassThru
     Start-Sleep -Seconds 3
@@ -151,8 +161,8 @@ try {
         $target = Join-Path $installed $name
         $saved = Join-Path $backup $name
         try {
-            if (Test-Path -LiteralPath $saved) { Copy-Item -LiteralPath $saved -Destination $target -Force }
-            elseif (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+            if (Test-Path -LiteralPath $saved) { Put $saved $target }
+            elseif (Test-Path -LiteralPath $target) { Put '' $target }
         } catch { $failure += '; rollback: ' + $_.Exception.Message }
     }
     @{success=$false;error=$failure} | ConvertTo-Json | Set-Content (Join-Path $PSScriptRoot 'result.json')

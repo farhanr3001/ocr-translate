@@ -170,13 +170,15 @@ def test_quick_translations_follow_the_page_too():
     image = lambda top: page[top:top + 400].copy()
     pixels = gray(image(600))[82:108, 18:338]
     anchor = SimpleNamespace(rect=Rect(118, 132, 320, 26), pixels=pixels)
-    moves = []
-    engine = SimpleNamespace(anchors=SimpleNamespace(items={'manual': anchor}), page_moved=SimpleNamespace(emit=moves.append))
+    moves, lost = [], []
+    engine = SimpleNamespace(anchors=SimpleNamespace(items={'manual': anchor}), page_moved=SimpleNamespace(emit=moves.append),
+                             source_lost=SimpleNamespace(emit=lost.append))
     follower = QuickFollower(engine, bounds)
     assert follower.look(image(600)) is None and follower.look(image(600)) is None
     assert follower.look(image(630)) == set() and moves == [{'manual': (Rect(118, 102, 320, 26), None)}]
     assert follower.look(image(692)) == set() and 'manual' in follower.cut
-    assert follower.look(image(760)) == {'manual'} and not follower.cut
+    assert not lost
+    assert follower.look(image(760)) == set() and lost == ['manual'] and not engine.anchors.items and not follower.cut
 
 
 def test_overlay_is_cut_parked_and_brought_back(monkeypatch):
