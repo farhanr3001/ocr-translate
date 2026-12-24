@@ -198,6 +198,16 @@ def same_place_text(a_text, a_rect, b_text, b_rect):
     return a_rect.overlap(b_rect) >= .5 and text_related(normalize(a_text), normalize(b_text))
 
 
+def _gray_frame(engine, bounds):
+    """What is on screen right now, or None where it cannot be seen."""
+    from .scene import _gray
+    try:
+        frame, protected = engine._masked(engine.capture.capture(bounds).copy(), bounds)
+    except OSError:
+        return None
+    return None if protected else _gray(frame)
+
+
 def reconcile_zone_blocks(engine, state, bounds, blocks):
     """Suppress only overlapping fragments; never touch disjoint watch areas.
 
@@ -846,6 +856,8 @@ class Engine(QObject):
                     if words_remain(glyphs, on_screen, segment.line_height) or segment.remains(gray):
                         verified.pop(identifier, None)  # Same words, new scenery behind them.
                         continue
+                    if Engine._drift(self, state, bounds, segment, gray):
+                        continue
                     # This overlay was published against exact source pixels.
                     # Leave ordinary OCR reconciliation to recognize any edit.
                     segment.shown_key = segment.shown_source = ''
@@ -870,6 +882,25 @@ class Engine(QObject):
                 continue
             segment.rect = Rect(new.x - bounds.x, new.y - bounds.y, segment.rect.w, segment.rect.h)
             self.source_moved.emit(key, new)
+
+    def _drift(self, state, bounds, segment, gray):
+        """Take an overlay along with words that slide over the screen."""
+        now = time.monotonic()
+        if not getattr(self, 'fast_watch', False) or now - state.get('scenery_at', float('-inf')) > 2:
+            return False  # Pages scroll; VisualAnchors follows those exactly.
+        place = segment.drifted(gray)
+        if place is None:
+            return False
+        if place != segment.rect:
+            segment.slide(place, gray, now)
+            state.get('verified_rows', {}).pop(segment.id, None)
+            absolute = Rect(bounds.x + place.x, bounds.y + place.y, place.w, place.h)
+            anchor = self.anchors.items.get(segment.id)
+            if anchor:
+                anchor.rect, anchor.pixels = absolute, segment.pixels
+            if segment.shown_key:
+                self.source_moved.emit(segment.id, absolute)
+        return True
 
     async def _until_next_look(self, seconds, zones, started):
         """Wait for the next look, or until something changes on a still screen."""
@@ -906,7 +937,10 @@ class Engine(QObject):
                 continue
             live_scenes = {zone['scene'] for zone in zones}
             previews = {scene: image for scene, image in previews.items() if scene in live_scenes}
-            state = zones[cursor % len(zones)]
+            sliding = [zone for zone in zones if any(time.monotonic() - s.followed < .6
+                                                     for s in zone['scene'].segments.values())]
+            # Words on the move get every other look, so their overlay glides.
+            state = sliding[cursor // 2 % len(sliding)] if sliding and cursor % 2 else zones[cursor // (2 if sliding else 1) % len(zones)]
             cursor += 1
             bounds, scene = state['bounds'], state['scene']
             previous = {item for item in suspects if item[0] is scene}
@@ -936,7 +970,7 @@ class Engine(QObject):
                     continue
                 if segment.block.standalone and same_bright_strokes(segment.pixels, current):
                     continue
-                if segment.remains(gray):
+                if segment.remains(gray) or Engine._drift(self, state, bounds, segment, gray):
                     continue
                 evidence = state.get('verified_rows', {}).get(segment.id)
                 original = segment.pixels
@@ -1053,9 +1087,17 @@ class Engine(QObject):
                 segment.shown_key = segment.shown_source = ''
             self.anchors.items.pop(segment_id, None)
             self.removed.emit(segment_id)
+        latest = None
         for segment_id in moved_ids:
             segment = scene.segments.get(segment_id)
             if segment is not None and segment.shown_key:
+                if time.monotonic() - segment.followed < 1:
+                    # The picture just read is older than the last look at
+                    # these sliding words: go to where they are by now.
+                    if latest is None:
+                        latest = _gray_frame(self, bounds)
+                    if latest is not None and Engine._drift(self, state, bounds, segment, latest):
+                        continue
                 rect = Rect(bounds.x + segment.rect.x, bounds.y + segment.rect.y, segment.rect.w, segment.rect.h)
                 anchor = self.anchors.items.get(segment_id)
                 if anchor:
@@ -1270,6 +1312,11 @@ class Engine(QObject):
                 return
             if segment.shown_key and similarity(segment.shown_key, segment.key) >= similarity(key, segment.key):
                 return
+        slid = False
+        if self.fast_watch and time.monotonic() - state.get('scenery_at', float('-inf')) < 2:
+            # The words may have slid on while they were being translated.
+            latest = _gray_frame(self, bounds)
+            slid = latest is not None and not segment.remains(latest) and Engine._drift(self, state, bounds, segment, latest)
         self.store.record(source, arabic, title)
         rect = Rect(bounds.x + segment.rect.x, bounds.y + segment.rect.y, segment.rect.w, segment.rect.h)
         result = Translation(segment.id, source, arabic, rect, title, cached,
@@ -1297,6 +1344,8 @@ class Engine(QObject):
             current = image if verified_capture else state.get('image')
             if current is not None:
                 self.anchors.add(result, current, segment.rect, float('inf'), capture_bounds=bounds)
+                if slid and segment.id in self.anchors.items:
+                    self.anchors.items[segment.id].pixels = segment.pixels
         if self.settings.debug:
             self.diagnostics.emit({'text': source, 'normalized': key, 'confidence': 'not provided by Windows OCR',
                 'cached': cached, 'latency_ms': result.latency_ms, 'id': result.id})

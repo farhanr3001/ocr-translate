@@ -175,3 +175,13 @@ def test_a_heading_is_covered_evenly_and_a_wrapped_label_goes_on_below(qt):
     assert above >= 2 and abs(above - below) <= 1 and heading.side_margin == 2
     label, _ = drawn_overlay(qt, Rect(200, 200, 60, 30), 'إبقاء الهدف في وسط الشاشة دائمًا', max_extra=0, line_height=30)
     assert label.height() > 60 and label.fit_margin == 2
+
+
+def test_a_paragraph_box_reaches_both_ends_of_the_longest_row(qt):
+    source = Rect(200, 200, 400, 51)
+    text = 'بدلاً من ذلك، يمكنك استخدام نظام الشبكة الديناميكي الجديد لقياس مسافة هدفك.'
+    overlay, image = drawn_overlay(qt, source, text, max_extra=0, line_height=22)
+    assert overlay.paragraph
+    assert overlay.width() >= source.w + overlay.side_margin * 2
+    for x in (overlay.side_margin, overlay.side_margin + source.w - 1):
+        assert image.pixelColor(x, overlay.fit_margin + 4).alpha() > 230

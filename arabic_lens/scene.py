@@ -16,7 +16,7 @@ import numpy as np
 
 from .anchors import VisualAnchors
 from .models import Rect, TextBlock
-from .readings import (Votes, background_moves, believable, ink_of, ink_remains, numbers, quality, refine_ink,
+from .readings import (Votes, background_moves, believable, find_ink, ink_of, ink_remains, numbers, quality, refine_ink,
                        same_line_reread, words_remain, worse_reread)
 from .languages import is_arabic
 from .text import normalize, plausible_word
@@ -110,6 +110,7 @@ class Segment:
     heard: dict = field(default_factory=dict)  # wording -> (first read, last read, times)
     grown: float = float('-inf')  # When the wording last got longer (typing).
     ink: tuple | None = None  # (rect, strokes common to every read of these words)
+    followed: float = float('-inf')  # When its words were last seen sliding over the screen.
     pending_key: str = ''
     seen_below: bool = False  # A read showed the area beneath its last line.
     task: object = None
@@ -126,6 +127,26 @@ class Segment:
         if words_remain(self.pixels, _gray(crop(image, self.rect)), self.line_height):
             return True
         return self.ink is not None and ink_remains(self.ink[1], _gray(crop(image, self.ink[0])), self.line_height)
+
+    def drifted(self, gray, reach=64):
+        """Where these words slid to with moving scenery, or None."""
+        if len(self.key.replace(' ', '')) < 4 or self.rect.h > self.line_height * 2.6:
+            return None  # Too few letters to be sure, or a page of text.
+        place, ink = self.ink or (self.rect, ink_of(self.pixels, self.line_height))
+        found = find_ink(ink, gray, place, reach)
+        if found is None:
+            return None
+        return Rect(self.rect.x + found.x - place.x, self.rect.y + found.y - place.y, self.rect.w, self.rect.h)
+
+    def slide(self, rect, gray, now):
+        """Take the place found by `drifted`, with a fresh sample from there."""
+        if self.ink is not None:
+            place = self.ink[0]
+            self.ink = (Rect(place.x + rect.x - self.rect.x, place.y + rect.y - self.rect.y, place.w, place.h), self.ink[1])
+        self.rect, self.followed = rect, now
+        pixels = crop(gray, rect)
+        if pixels is not None and pixels.shape == (rect.h, rect.w):
+            self.pixels = pixels.copy()
 
     def remember_ink(self, image, same_words):
         """Keep only the strokes present in every look at the same words."""
@@ -214,6 +235,10 @@ class TextScene:
             if (len(key) >= 3 and abs(a.x - b.x) <= max(12, height) and abs(a.h - b.h) <= max(6, height * .6)
                     and (key == segment.key or similarity(segment.key, key) >= .9)):
                 return 1.2 + (.3 if key == segment.key else 0) - min(.9, abs(a.y - b.y) / 3000)
+            # A label that slides with the scenery moves both ways at once.
+            distance = max(abs(a.x - b.x), abs(a.y - b.y))
+            if key == segment.key and len(key) >= 6 and distance <= 160 and segment.followed > float('-inf'):
+                return 1.0 - distance / 400
             return 0.0
         if not related and not (same_start and overlap >= .3):
             return 0.0
