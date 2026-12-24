@@ -212,6 +212,32 @@ def read_glyphs(network, characters, tensor, width):
     return glyphs
 
 
+UNREAD_PICTURE = '▣'
+
+
+def foreign(character):
+    return ord(character) > 0x24f and character not in '‘’“”–—…•·€™'
+
+
+def pictures_apart(glyphs):
+    """Glyphs with a lone sign of another script marked as a picture.
+
+    A round button in an English sentence comes back as "③", a boxed E as "国".
+    That is no reason to throw the sentence away.
+    """
+    odd = [glyph for glyph in glyphs if foreign(glyph[0])]
+    if not odd or len(odd) > 2 or sum(glyph[0].isascii() and glyph[0].isalpha() for glyph in glyphs) < 6 * len(odd):
+        return glyphs
+    apart = []
+    for glyph in glyphs:
+        if foreign(glyph[0]):
+            space = [' ', 1.0, glyph[2], glyph[2]]
+            apart += [space, [UNREAD_PICTURE, *glyph[1:]], space]
+        else:
+            apart.append(glyph)
+    return apart
+
+
 class LatinReader:
     """English lines as words with rectangles, like the Windows OCR result."""
 
@@ -228,10 +254,10 @@ class LatinReader:
         glyphs = read_glyphs(self.network, self.characters, tensor, width)
         if not glyphs:
             return [], 0.0
+        glyphs = pictures_apart(glyphs)
         letters = [glyph for glyph in glyphs if glyph[0] != ' ']
         certainty = float(np.mean([glyph[1] for glyph in letters])) if letters else 0.0
-        # A round button comes back as "③" or "Ⓐ": a picture in English text.
-        if any(ord(glyph[0]) > 0x24f and glyph[0] not in '‘’“”–—…•·€™' and not PICTURE.match(glyph[0]) for glyph in letters):
+        if any(foreign(glyph[0]) and glyph[0] != UNREAD_PICTURE for glyph in letters):
             return [], 0.0  # Chinese and other scripts: a picture taken for text.
         body = full_line(''.join(glyph[0] for glyph in letters), tight(image, rect), rect)
         words, word = [], []
