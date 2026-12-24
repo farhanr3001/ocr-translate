@@ -154,7 +154,8 @@ class WindowsOcrProvider:
                 rect = Rect(round(box.x), round(box.y), round(box.width), round(box.height))
                 container = line_container if is_prose_line else TextContainerDetector.containing(panels, rect)
                 # Sentence grammar must not join different desktop columns.
-                separated = previous_box and box.x - (previous_box.x + previous_box.width) > max(24, box.height * (2.5 if is_prose_line else 1.05))
+                goes_on = is_prose_line or len(line.words) >= 3 and runs and re.search(r'[a-z][.,!?…]+$', runs[-1][1][-1].text)
+                separated = previous_box and box.x - (previous_box.x + previous_box.width) > max(24, box.height * (2.5 if goes_on else 1.05))
                 if not runs or container != runs[-1][0] or separated:
                     runs.append((container, []))
                 runs[-1][1].append(word)

@@ -90,6 +90,16 @@ def repair_reading(text):
     # A key and the "to" after it: "Press Fto open the door".
     text = re.sub(r'\b(Press|Hold|Tap|Hit|PRESS|HOLD|TAP|HIT) ([A-Z0-9])([Tt][Oo])\b', r'\1 \2 \3', text)
     text = re.sub(r"(?<![\w'’])l(?= [a-z]{2})", 'I', text)
+    text = re.sub(r'(?<![\w.:,/-])(\d{1,3})O(?![\w-])', r'\g<1>0', text)  # "4O YEARS LATER"
+    # "Why donftyou", "I dont know": the sign in the middle is easily lost.
+    text = re.sub(r"\b((?:[Dd]o|[Dd]id|[Dd]oes|[Ii]s|[Aa]re|[Ww]as|[Ww]ere|[Hh]as|[Hh]ave|[Hh]ad|[Ww]ould|[Cc]ould|[Ss]hould)n)f?t(?=(?:you|he|she|it|we|they|i|be|know)?\b)",
+                  r"\1't", text)
+    text = re.sub(r"\b([Cc]an|[Ww]on)ft(?=(?:you|he|she|it|we|they|i|be)?\b)", r"\1't", text)
+    # "Why don'tyou", "I'mfine": nothing follows the end of a contraction.
+    text = re.sub(r"(?<=[A-Za-z])((?:n['’]t|['’](?:re|ll|ve|m|s)))([a-z]{2,16})\b",
+                  lambda m: f'{m[1]} {m[2]}' if plausible_word(m[2]) else m[0], text)
+    # The dots of "...you have" run together in a heavy outline.
+    text = re.sub(r'^m(?=(?:you|your|and|but|the|that|this|then|with|just|not|for|we|they|she|his|her|because|or)\b)', '...', text)
     text = re.sub(r'(?<=\b[Tt]o )1[0o]{2}k(?= (?:at|around|for|inside|behind)\b)', 'look', text)  # "to look at"
     if len(text.split()) < 3:
         return text
@@ -347,7 +357,8 @@ def group_lines(lines, area_width=None):
                 continue
             horizontal = max(0, min(a.right, b.right) - max(a.x, b.x)) / max(1, min(a.w, b.w))
             gap = b.y - a.bottom
-            if -4 <= gap <= max(6, max(previous_height,b.h) * .7) and horizontal > .3:
+            # Boxes of outlined subtitles are tall: those of two rows overlap.
+            if -max(4, min(previous_height, b.h) * .25) <= gap <= max(6, max(previous_height,b.h) * .7) and horizontal > .3:
                 best = block
                 break
         if best:
@@ -368,10 +379,11 @@ def group_lines(lines, area_width=None):
 
 
 def is_list_item(text):
-    # "Label: 12" rows are list items; a clock time ("23:33 Name: hi") is not.
+    # "Label: 12" rows are list items; a clock time ("23:33 Name: hi",
+    # "The ferry leaves at 18:45") is not.
     if re.match(r'^\s*\[?\d{1,2}:\d{2}', text):
         return False
-    return bool(re.match(r'^\s*(?:[•●▪·*\-–\ufffd]\s*|\d+[.)]\s+|[^.!?]{1,45}:\s*[$£€]?\d)', text))
+    return bool(re.match(r'^\s*(?:[•●▪·*\-–\ufffd]\s*|\d+[.)]\s+|[^.!?]{1,45}(?:(?<!\d):\s*|:\s+)[$£€]?\d)', text))
 
 
 def align_list_columns(blocks):

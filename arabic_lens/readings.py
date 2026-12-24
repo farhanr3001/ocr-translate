@@ -217,7 +217,8 @@ def quality(text):
             good = word.casefold() in SHORT or (word.isupper() and len(words) >= 3)
         else:
             # A capitalised unknown word inside a sentence is usually a name.
-            good = (plausible_word(plain) or plausible_word(plain.split("'")[0])
+            stem = re.fullmatch('([a-z]{4,})(?:ed|ing)', plain.casefold())  # "synced"
+            good = (plausible_word(plain) or plausible_word(plain.split("'")[0]) or bool(stem) and plausible_word(stem[1])
                     or (len(words) >= 3 and index and word[0].isupper() and word[1:].islower()
                         and not re.search(r'[^aeiouy]{5}', word)))
         weight += size * good
@@ -328,27 +329,30 @@ def swap_numbers(old_source, arabic, new_source):
     return re.sub(pattern, lambda match: changes.get(match.group(), match.group()), arabic)
 
 
-def text_appeared(previous, current, known=()):
+def text_appeared(previous, current, known=(), before=None):
     """Whether line-shaped strokes that belong to no known line hold still.
 
     Subtitles, HUD labels and pop-ups stay fixed on screen while the scenery
     moves behind them. Comparing two captures therefore separates new text from
     moving grass or water for a fraction of the cost of an OCR pass.
+    Strokes that an earlier picture `before` had already do not count.
     """
     if previous is None or current is None or previous.shape != current.shape:
         return True
-    before, after = (image if image.ndim == 2 else cv2.cvtColor(
-        image, cv2.COLOR_BGRA2GRAY if image.shape[2] == 4 else cv2.COLOR_BGR2GRAY) for image in (previous, current))
+    first, after, old = (image if image is None or image.ndim == 2 else cv2.cvtColor(
+        image, cv2.COLOR_BGRA2GRAY if image.shape[2] == 4 else cv2.COLOR_BGR2GRAY) for image in (previous, current, before))
     kernel = np.ones((9, 9), np.uint8)
     # Pale letters and dark letters separately: together, the two halves of
     # outlined lettering melt into one solid bar that no longer looks like text.
-    return any(_held_line(before, after, operation, kernel, known)
+    return any(_held_line(first, after, operation, kernel, known, old)
                for operation in (cv2.MORPH_TOPHAT, cv2.MORPH_BLACKHAT))
 
 
-def _held_line(before, after, operation, kernel, known):
+def _held_line(before, after, operation, kernel, known, old=None):
     held = (cv2.min(cv2.morphologyEx(before, operation, kernel),
                     cv2.morphologyEx(after, operation, kernel)) > 34).astype(np.uint8)
+    if old is not None:
+        held[cv2.dilate(cv2.morphologyEx(old, operation, kernel), np.ones((3, 3), np.uint8)) > 34] = 0
     height, width = held.shape
     for rect in known:
         held[max(0, rect.y - 4):min(height, rect.bottom + 4), max(0, rect.x - 6):min(width, rect.right + 6)] = 0

@@ -4,6 +4,7 @@ import threading
 import time
 import math
 from dataclasses import replace
+from difflib import SequenceMatcher
 from PySide6.QtCore import QObject, Signal
 from .windows import CaptureService, PreviewCaptureService, active_window, window_identity, source_window_current, window_at_rect, monitor_rect, unfocused
 from .models import Rect, Translation, neighboring_line_pitch
@@ -17,7 +18,7 @@ from .icons import mark, plain, shifted
 from .languages import source_of
 from .scene import TextScene
 from .screen_changes import ScreenChanges
-from .readings import background_moves, believable, numbers, partial_reread, same_line_reread, swap_numbers, text_appeared, words_remain
+from .readings import background_moves, believable, numbers, partial_reread, quality, same_line_reread, swap_numbers, text_appeared, words_remain
 
 log = logging.getLogger(__name__)
 SCENERY = .5  # Seconds of large changes after which an area counts as moving pictures.
@@ -175,7 +176,11 @@ def contained_text(small_text, small_rect, large_text, large_rect):
     if intersection.w * intersection.h < area * .9:
         return False
     small, large = normalize(small_text), normalize(large_text)
-    return bool(small) and len(large) > len(small) + 3 and small in large
+    if not small or len(large) <= len(small) + 3:
+        return False
+    # The same pixels, read a little differently: "mave nightmares".
+    return small in large or len(small) >= 8 and sum(
+        run.size for run in SequenceMatcher(None, small, large, autojunk=False).get_matching_blocks() if run.size >= 3) >= .8 * len(small)
 
 
 def cut_from_line(small_text, small_rect, large_text, large_rect, large_line):
@@ -185,11 +190,26 @@ def cut_from_line(small_text, small_rect, large_text, large_rect, large_line):
     row the place alone decides: both units looked at the same pixels, so a
     word there is part of the row however it was read ("-Tag", "Taz").
     """
-    if large_rect.h > large_line * 1.6 or len(small_text) >= len(large_text) * .6 or not believable(large_text):
+    if large_rect.h > large_line * 1.6 or len(small_text) >= len(large_text) * .6 or quality(large_text) < .6:
         return False
     inside = small_rect.intersect(large_rect)
     return (large_rect.w >= small_rect.w * 1.5 and small_rect.h <= large_rect.h * 1.6
             and inside.w >= small_rect.w * .9 and inside.h >= small_rect.h * .6)
+
+
+def rows_of(block, rect):
+    """The lines of a paragraph as (text, rectangle) where `rect` holds the whole."""
+    lines = getattr(block, '_lines', None) or []
+    if len(lines) < 2:
+        return [(block.text, rect)]
+    x, y = min(line.rect.x for line in lines), min(line.rect.y for line in lines)
+    return [(line.text, Rect(rect.x + line.rect.x - x, rect.y + line.rect.y - y, line.rect.w, line.rect.h)) for line in lines]
+
+
+def piece_of(small_text, small_rect, large_block, large_rect, large_line):
+    """One tile holds text of which this is only what another tile saw."""
+    return contained_text(small_text, small_rect, large_block.text, large_rect) or any(
+        cut_from_line(small_text, small_rect, text, rect, large_line) for text, rect in rows_of(large_block, large_rect))
 
 
 def typical_line_height(segment, segments):
@@ -248,13 +268,11 @@ def reconcile_zone_blocks(engine, state, bounds, blocks):
             for segment in list(other['scene'].segments.values()):
                 old_rect = Rect(other_bounds.x+segment.rect.x,other_bounds.y+segment.rect.y,segment.rect.w,segment.rect.h)
                 same = same_place_text(block.text, absolute, segment.text, old_rect)
-                if contained_text(block.text,absolute,segment.text,old_rect) or cut_from_line(
-                        block.text, absolute, segment.text, old_rect, segment.line_height) or (
+                if piece_of(block.text, absolute, segment.block, old_rect, segment.line_height) or (
                         same and len(block.text) <= len(segment.text) + 3):
                     duplicate = True
                     break
-                if contained_text(segment.text,old_rect,block.text,absolute) or cut_from_line(
-                        segment.text, old_rect, block.text, absolute, first_line_height(block)) or same:
+                if piece_of(segment.text, old_rect, block, absolute, first_line_height(block)) or same:
                     engine._retire_segment(other, segment.id)
             if duplicate: break
         if not duplicate: kept.append(block)
@@ -621,9 +639,14 @@ class Engine(QObject):
                     scan_plan = scan_plan[cursor:] + scan_plan[:cursor]
                     if self.fast_watch and self.settings.provider == 'Built-in offline':
                         scan_plan.sort(key=lambda entry: Engine._watch_scan_priority(self.zone_states, entry, np))
-                    for index,bounds,preview,core,multiple in scan_plan:
+                    waiting, again = list(scan_plan), list(scan_plan)
+                    while waiting:
                         if not self.watch or frame_generation != self.generation:
                             break
+                        entry = Engine._next_scan(self.zone_states, waiting, again, time.monotonic())
+                        index,bounds,preview,core,multiple = entry
+                        if core is not None:  # Another tile may have widened it by now.
+                            bounds = self.zone_states.get(index, {}).get('reach') or bounds
                         owner = active[0]
                         if configured:
                             # A drawn area belongs to the window visible beneath
@@ -681,6 +704,22 @@ class Engine(QObject):
             if 8 <= pixels <= preview.shape[0] * preview.shape[1] * .18:
                 return 1
         return 2
+
+    @staticmethod
+    def _next_scan(states, waiting, again, now):
+        """The next unit of this round. One where text was just seen to come or
+        go need not wait for the others, not even if it had its turn already."""
+        due = lambda entry: (states.get(entry[0], {}).get('urgent_ocr')
+                             and now - states[entry[0]].get('last_ocr', 0) >= .16)
+        for queue in (waiting, again):
+            entry = next((entry for entry in queue if due(entry)), None)
+            if entry is not None:
+                if queue is again:
+                    again.remove(entry)
+                else:
+                    waiting.remove(entry)
+                return entry
+        return waiting.pop(0)
 
     def _masked(self, image, bounds):
         """Hide our own capture-visible overlays from a capture (rare fallback)."""
@@ -973,6 +1012,51 @@ class Engine(QObject):
             if not all(changes.quiet(zone, started) for zone in zones):
                 return
 
+    def _watch_empty_rows(self, now):
+        """Look for the next subtitle where the last one stood.
+
+        In a film every part of the picture changes all the time, and a round of
+        reading them all takes half a second. The next subtitle almost always
+        comes at the place of the last one, so that row is looked at more often.
+        """
+        states = [state for state in self.zone_states.values() if 'scene' in state and state.get('core')]
+        if not any(now - state.get('scenery_at', float('-inf')) < 2 for state in states):
+            return
+        for state in states:
+            bounds, segments, rows = state['bounds'], state['scene'].segments, state.setdefault('text_rows', {})
+            for segment in segments.values():
+                if segment.shown_key and ' ' in segment.key:
+                    rows[segment.id] = (bounds.y + segment.rect.y, segment.rect.h, segment.line_height, now)
+            empty = None
+            for identifier, (y, h, line, seen) in list(rows.items()):
+                if now - seen > 15:
+                    rows.pop(identifier)
+                elif identifier not in segments and not any(
+                        s.rect.y < y + h - bounds.y and y - bounds.y < s.rect.bottom for s in segments.values()):
+                    empty = max(empty or (seen, y, h, line), (seen, y, h, line))
+            if empty is None or state.get('urgent_ocr'):
+                state.pop('row_looks', None)
+                continue
+            _, y, h, line = empty
+            row = Rect(bounds.x, y - line // 2, bounds.w, h + line).intersect(bounds)
+            try:
+                frame, protected = self._masked(self.capture.capture(row).copy(), row)
+            except OSError:
+                continue
+            looks = [look for look in state.get('row_looks', []) if look[0] == row]
+            state['row_looks'] = looks[-1:] + [(row, frame)]
+            if protected or len(looks) < 2 or not text_appeared(looks[1][1], frame, before=looks[0][1]):
+                continue
+            if now - state.get('last_ocr', 0) < .16:
+                state['row_looks'] = looks  # Too soon after the last read; look again.
+                continue
+            try:
+                state['image'] = self._masked(self.capture.capture(bounds).copy(), bounds)[0]
+            except OSError:
+                continue
+            state['pending_dirty'] = merge_dirty_rects(state.get('pending_dirty', []) + [row], bounds)
+            state['urgent_ocr'] = True
+
     async def _probe_watch_sources(self):
         """Confirm strong changes to visible text without waiting for OCR."""
         import numpy as np
@@ -983,6 +1067,7 @@ class Engine(QObject):
         cursor = 0
         while self.watch:
             await asyncio.sleep(.045)
+            Engine._watch_empty_rows(self, time.monotonic())
             zones = [state for state in self.zone_states.values()
                      if state['bounds'].w * state['bounds'].h <= 1_100_000
                      and not state.get('protected')
@@ -1127,7 +1212,9 @@ class Engine(QObject):
         from .scene import first_line_height, text_related
         from .text import normalize
         outer, kept = state['outer'], []
-        known = state['cut_rows'] = [row for row in state.get('cut_rows', []) if now < row[3]]
+        rows = [row for row in state.get('cut_rows', []) if now < row[3] + 10]
+        known = [row for row in rows if now < row[3]]
+        passed_on = [row for row in rows if now >= row[3] and row[2] == 'other']
         for block in blocks:
             r, line = block.rect, first_line_height(block)
             edge = 5 * line  # A reader may leave out the word that is cut.
@@ -1140,21 +1227,29 @@ class Engine(QObject):
                         and (row[2] != 'whole' or max(abs(row[1].x - here.x), abs(row[1].right - here.right)) <= line)), None)
             if row is None:
                 area = Rect(outer.x, bounds.y + r.y - line, outer.w, r.h + 2 * line).intersect(outer)
-                try:
-                    async with self.ocr_lock:
-                        frame, _ = self._masked(self.capture.capture(area).copy(), area)
-                        moving = self.fast_watch and now - state.get('scenery_at', float('-inf')) < 2
-                        found = await (self._get_ocr().read(frame, moving=True, scale=1.0) if moving
-                                       else self._get_ocr().read(frame, audit=False))
-                except (OSError, RuntimeError):
-                    found = []
-                spans = [Rect(area.x + b.rect.x, area.y + b.rect.y, b.rect.w, b.rect.h) for b in found]
+                moment, seen_area, found = getattr(self, 'last_row', (float('-inf'), area, []))
+                if not (time.monotonic() - moment < .3 and seen_area.w == area.w and seen_area.intersect(area).h >= .8 * area.h
+                        and any(text_related(normalize(b.text), key) for b in found)):
+                    # (The tile beside this one may just have read the same row.)
+                    try:
+                        async with self.ocr_lock:
+                            frame, _ = self._masked(self.capture.capture(area).copy(), area)
+                            moving = self.fast_watch and now - state.get('scenery_at', float('-inf')) < 2
+                            found = await (self._get_ocr().read(frame, moving=True, scale=1.0) if moving
+                                           else self._get_ocr().read(frame, audit=False))
+                    except (OSError, RuntimeError):
+                        found = []
+                    seen_area, self.last_row = area, (time.monotonic(), area, found)
+                spans = [Rect(seen_area.x + b.rect.x, seen_area.y + b.rect.y, b.rect.w, b.rect.h) for b in found]
                 spans = [b for b in spans if b.intersect(here).w >= .9 * r.w and b.intersect(here).h >= .5 * min(r.h, b.h)]
                 span = max(spans, key=lambda b: b.w, default=None)
                 if span is None or span.w <= r.w + max(8, line):
                     verdict = 'whole'  # It merely ends beside the edge, or cannot be read better.
                 elif core.x <= span.x + span.w // 2 < core.right:
                     verdict = 'own'
+                elif (any(text_related(old[0], key) and abs(old[1].y - here.y) <= line for old in passed_on)
+                        and not Engine._shown_elsewhere(self, state, here)):
+                    verdict = 'whole'  # The tile with the middle never came to show it.
                 else:
                     verdict = 'other'
                     for owner in self.zone_states.values():  # It need not find out by itself.
@@ -1162,6 +1257,7 @@ class Engine(QObject):
                         if (owner is not state and area and owner.get('outer') == outer and area.x <= span.x + span.w // 2 < area.right
                                 and area.y <= here.y + here.h // 2 < area.bottom):
                             Engine._widen(owner, span, line, now)
+                            Engine._read_soon(self, state, owner, span, line)
                 row = (key, here, verdict, now + (20 if verdict == 'whole' else 3))
                 known.append(row)
             if row[2] == 'whole':
@@ -1169,7 +1265,58 @@ class Engine(QObject):
             elif span is not None and row[2] == 'own':
                 state['widened'] = Engine._widen(state, span, line, now)
                 known.remove(row)
+        state['cut_rows'] = known + passed_on
         return kept
+
+    def _tell_owner(self, state, here, now):
+        """This tile's margin shows new words that a neighbour has yet to read."""
+        x, y = here.x + here.w // 2, here.y + here.h // 2
+        for owner in self.zone_states.values():
+            area = owner.get('core')
+            if (owner is state or not area or not (area.x <= x < area.right and area.y <= y < area.bottom)
+                    or owner.get('urgent_ocr') or owner.get('last_ocr', now) >= now or now < owner.get('told_at', 0)):
+                continue
+            owner['told_at'] = now + .8
+            Engine._read_soon(self, state, owner, here, here.h)
+
+    def _read_soon(self, state, owner, span, line):
+        """Have the tile with the middle of a line read it now, not next round."""
+        if Engine._shown_elsewhere(self, state, span):
+            return
+        area = owner['bounds']
+        row = Rect(area.x, span.y - line, area.w, span.h + 2 * line).intersect(area)
+        try:
+            owner['image'] = self._masked(self.capture.capture(area).copy(), area)[0]
+        except OSError:
+            return
+        owner['pending_dirty'] = merge_dirty_rects(owner.get('pending_dirty', []) + [row], area)
+        owner['urgent_ocr'] = True
+
+    def _shown_elsewhere(self, state, here):
+        """Another tile has text that covers this place on the screen."""
+        for other in self.zone_states.values():
+            if other is state or 'bounds' not in other or 'scene' not in other:
+                continue
+            corner = other['bounds']
+            for segment in other['scene'].segments.values():
+                r = segment.rect
+                both = Rect(corner.x + r.x, corner.y + r.y, r.w, r.h).intersect(here)
+                if both.w >= .8 * here.w and both.h >= .5 * min(here.h, r.h):
+                    return True
+        return False
+
+    def _film(self, state, now):
+        """Much of this screen is a moving picture: a game or a film.
+
+        Its calmer corners go to the bundled reader too. The thorough reading
+        meant for still pages takes up to .4 s, and all other tiles wait.
+        """
+        tiles = [s for s in self.zone_states.values() if s.get('outer') == state.get('outer') and s.get('core')]
+        moving = [s['scenery_at'] - s['scenery_from'] for s in tiles if now - s.get('scenery_at', float('-inf')) < 2]
+        many = lambda seconds: sum(lasted >= seconds for lasted in moving) * 3 >= len(tiles) > 1
+        if many(1.5):
+            self.film_until = now + 5  # A calm shot may follow.
+        return self.fast_watch and (many(SCENERY) or now < getattr(self, 'film_until', 0))
 
     async def _read_scene(self, state, bounds, core, np, now, hwnd=None):
         """OCR the accumulated changed strips of one unit and reconcile."""
@@ -1202,7 +1349,8 @@ class Engine(QObject):
             async with self.ocr_lock:
                 ocr = self._get_ocr()
                 scenery = self.fast_watch and now - state.get('scenery_at', float('-inf')) < 2
-                if scenery and (fast or state['scenery_at'] - state['scenery_from'] >= SCENERY):
+                if (scenery and (fast or state['scenery_at'] - state['scenery_from'] >= SCENERY)
+                        or core is not None and Engine._film(self, state, now)):
                     recognized = await ocr.read(crop_image, moving=True, scale=.67 if fast else 1.0)
                 else:
                     recognized = await (ocr.read(crop_image, audit=False) if fast else ocr.read(crop_image))
@@ -1225,6 +1373,9 @@ class Engine(QObject):
                 center_y = bounds.y + moved.rect.y + moved.rect.h // 2
                 if core is not None and not (core.x <= center_x < core.right
                         and core.y <= center_y < core.bottom):
+                    if fast and ' ' in moved.text.strip():
+                        Engine._tell_owner(self, state, Rect(bounds.x + moved.rect.x, bounds.y + moved.rect.y,
+                                                             moved.rect.w, moved.rect.h), now)
                     continue
                 if any(normalize(old.text) == normalize(moved.text)
                         and old.rect.overlap(moved.rect) > .65 for old in blocks):
