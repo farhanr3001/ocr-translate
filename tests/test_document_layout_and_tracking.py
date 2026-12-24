@@ -216,9 +216,9 @@ def test_manual_scroll_pipeline_reuses_translation_and_ocr(monkeypatch,tmp_path)
     desktop=[original]
     bounds=Rect(0,0,800,500);identity=(123,456,bounds)
     class Capture:
-        calls=0
+        calls=0  # Of the whole window; the texts alone are looked at more often.
         def capture(self,rect):
-            self.calls+=1
+            self.calls+=rect==bounds
             return desktop[0][rect.y:rect.bottom,rect.x:rect.right].copy()
         def close(self):pass
     class Preview(Capture):
@@ -239,6 +239,7 @@ def test_manual_scroll_pipeline_reuses_translation_and_ocr(monkeypatch,tmp_path)
     statuses=[];engine.status.connect(statuses.append)
     engine.translated.connect(results.append);engine.translated.connect(manager.show)
     engine.source_moved.connect(manager.follow_source)
+    engine.page_moved.connect(manager.follow_page)
     engine.source_lost.connect(lambda key:manager.remove(key,immediate=True))
     try:
         engine.translate_region(bounds,'Document',identity)
@@ -250,7 +251,8 @@ def test_manual_scroll_pipeline_reuses_translation_and_ocr(monkeypatch,tmp_path)
         QTest.qWait(550);qt.processEvents()
         assert engine.capture.calls==full_calls and len(calls)==initial_ocr_calls
         scrolled=np.zeros_like(original);scrolled[:-72]=original[72:];desktop[0]=scrolled
-        wait(qt,lambda:'manual' not in manager.windows and second.y()==old_y-72)
+        # The edge cuts the first text: so does its overlay, until none of it shows.
+        wait(qt,lambda:manager.windows['manual'].rows is not None and second.y()==old_y-72)
         # A changed source may receive a bounded OCR confirmation before its
         # overlay is retired. It must never issue another translation.
         assert len(results)==3 and len(calls)<=initial_ocr_calls+2
@@ -259,7 +261,7 @@ def test_manual_scroll_pipeline_reuses_translation_and_ocr(monkeypatch,tmp_path)
         assert len(calls)==scroll_ocr_calls
         desktop[0]=np.zeros_like(original)
         wait(qt,lambda:not manager.windows)
-        assert len(results)==3 and len(calls)<=scroll_ocr_calls+4
+        assert len(results)==3 and len(calls)<=scroll_ocr_calls+6
     finally:
         manager.clear(immediate=True);engine.close();store.close()
 
@@ -328,6 +330,8 @@ def test_focused_watch_area_crops_capture_and_removes_scrolled_text(monkeypatch,
     engine.source_lost.connect(lost.append)
     engine.removed.connect(lost.append)  # Watch retires vanished text by id.
     engine.source_moved.connect(lambda key,rect:moved.append((key,rect)))
+    # A scrolled page: overlays go along, and those out of view are put aside.
+    engine.page_moved.connect(lambda moves:[moved.append((key,rect)) if rect else lost.append(key) for key,(rect,_) in moves.items()])
     try:
         engine.set_watch(True)
         wait(qt,lambda:len(results)>=2)

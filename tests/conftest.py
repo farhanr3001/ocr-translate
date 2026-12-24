@@ -31,6 +31,26 @@ def keep_test_windows_off_desktop(monkeypatch):
     monkeypatch.setattr(QWidget, 'show', show_hidden)
 
 
+@pytest.fixture(autouse=True)
+def ignore_what_happens_on_the_real_screen(monkeypatch):
+    """Tests show the engine pictures of their own; whatever moves on the
+    developer's monitor meanwhile must not make it look again."""
+    from arabic_lens import engine
+
+    class NoReports:
+        def __init__(self, notify=None):
+            pass
+
+        def start(self):
+            pass
+
+        stop = start
+
+        def quiet(self, rect, since):
+            return False
+    monkeypatch.setattr(engine, 'ScreenChanges', NoReports)
+
+
 @pytest.fixture
 def watch_engine():
     """Build a Watch engine using the real scan/scene code with stub capture

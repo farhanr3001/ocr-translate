@@ -18,6 +18,7 @@ from .icons import mark, plain, shifted
 from .languages import source_of
 from .scene import TextScene
 from .screen_changes import ScreenChanges
+from .scrolling import PageFollower, QuickFollower, move_segment, seen
 from .readings import background_moves, believable, numbers, partial_reread, quality, same_line_reread, swap_numbers, text_appeared, words_remain
 
 log = logging.getLogger(__name__)
@@ -392,6 +393,8 @@ class Engine(QObject):
     source_lost = Signal(str)
     region_alive = Signal(str)
     watch_cleared = Signal()
+    page_moved = Signal(object)  # {id: (rectangle or None, rows that may be drawn)} after a scroll.
+    merge_areas = staticmethod(lambda rects, bounds: merge_dirty_rects(rects, bounds))
 
     def __init__(self, settings, store):
         super().__init__()
@@ -415,7 +418,11 @@ class Engine(QObject):
         asyncio.set_event_loop(self.loop)
         self.capture = CaptureService()
         self.screen_changed = asyncio.Event()
-        self.changes = ScreenChanges(lambda: self.loop.call_soon_threadsafe(self.screen_changed.set))
+        self.follower = PageFollower(self)
+        def changed():
+            self.screen_changed.set()
+            self.follower.changed.set()
+        self.changes = ScreenChanges(lambda: self.loop.call_soon_threadsafe(changed))
         self.preview_capture = PreviewCaptureService()
         self.preview_capture.changes = self.changes
         self.ocr = None
@@ -430,6 +437,7 @@ class Engine(QObject):
         self.jobs = {}
         self.manual = self.watcher = None
         self.retire_probe = None
+        self.page_watch = None
         self.context = None
         self.generation = 0
         self.backoff = 0
@@ -525,6 +533,12 @@ class Engine(QObject):
     def set_watch(self, enabled):
         self._submit(self._set_watch(enabled))
 
+    def _forget_zones(self):
+        """Watch starts afresh: other areas, another window or switched off."""
+        self.zone_states.clear()
+        if getattr(self, 'follower', None):
+            self.follower.clear()
+
     def _drop_watch_anchors(self):
         for key in list(self.anchors.items):
             if key.startswith('watch-'):
@@ -540,13 +554,17 @@ class Engine(QObject):
             self.retire_probe.cancel()
             await asyncio.gather(self.retire_probe, return_exceptions=True)
             self.retire_probe = None
+        if self.page_watch:
+            self.page_watch.cancel()
+            await asyncio.gather(self.page_watch, return_exceptions=True)
+            self.page_watch = None
         if self.watcher:
             self.watcher.cancel()
             await asyncio.gather(self.watcher, return_exceptions=True)
             self.watcher = None
         self._cancel_jobs()
         self.tracker.clear()
-        self.zone_states.clear()
+        Engine._forget_zones(self)
         self.context = None
         self.watch_cleared.emit()
         self.watch_changed.emit(enabled)
@@ -555,6 +573,7 @@ class Engine(QObject):
             self.watcher = asyncio.create_task(self._watch_loop())
             if self.fast_watch_removal:
                 self.retire_probe = asyncio.create_task(self._probe_watch_sources())
+            self.page_watch = asyncio.create_task(self.follower.run())
         else:
             self.changes.stop()
 
@@ -570,7 +589,7 @@ class Engine(QObject):
             while self.watch:
                 started = time.monotonic()
                 if frame_generation != self.generation:
-                    self.zone_states.clear()
+                    Engine._forget_zones(self)
                     frame_generation = self.generation
                 active = active_window(False if self.settings.watch_fullscreen else self.settings.active_only)
                 if active:
@@ -585,10 +604,10 @@ class Engine(QObject):
                         self.generation += 1
                         self._cancel_jobs()
                         for state in self.zone_states.values():
-                            for segment_id in list(state['scene'].segments) if 'scene' in state else []:
+                            for segment_id in list(state['scene'].segments) + list(state.get('away', ())) if 'scene' in state else []:
                                 self.removed.emit(segment_id)
                         self.tracker.clear()
-                        self.zone_states.clear()
+                        Engine._forget_zones(self)
                         self._drop_watch_anchors()
                         self.context = None
                         frame_generation = self.generation
@@ -613,7 +632,7 @@ class Engine(QObject):
                     self.generation += 1
                     self._cancel_jobs()
                     self.tracker.clear()
-                    self.zone_states.clear()
+                    Engine._forget_zones(self)
                     self.watch_cleared.emit()
                     self.context = identity
                     self._drop_watch_anchors()
@@ -644,6 +663,8 @@ class Engine(QObject):
                     scan_plan = scan_plan[cursor:] + scan_plan[:cursor]
                     if self.fast_watch and self.settings.provider == 'Built-in offline':
                         scan_plan.sort(key=lambda entry: Engine._watch_scan_priority(self.zone_states, entry, np))
+                    if any(entry[3] is not None and 'settled' in self.zone_states.get(entry[0], {}) for entry in scan_plan):
+                        await self._scan_moved_screen(scan_plan, active[2], np, active[0])
                     waiting, again = list(scan_plan), list(scan_plan)
                     while waiting:
                         if not self.watch or frame_generation != self.generation:
@@ -672,7 +693,9 @@ class Engine(QObject):
                 interval = 100 if fast_watch else min(self.settings.scan_ms, 250)
                 if Engine._calm(self, zones, 5):
                     interval = max(interval, 300)  # A change still ends the wait at once.
-                await Engine._until_next_look(self, max(.05, interval / 1000 - (time.monotonic() - started)), zones, started)
+                if any('settled' in state for state in self.zone_states.values()):
+                    interval = 30  # A page is scrolling: read what comes into view.
+                await Engine._until_next_look(self, max(.05 if interval > 50 else .01, interval / 1000 - (time.monotonic() - started)), zones, started)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -756,6 +779,9 @@ class Engine(QObject):
         state['bounds'] = bounds
         state['core'] = core
         state['outer'] = outer
+        if 'settled' in state:
+            await self._scan_moved_page(state, bounds, core, title, np, hwnd)
+            return
         if preview is None:
             preview = self.preview_capture.capture(bounds)
         preview, _ = self._masked(preview.copy(), bounds)
@@ -775,6 +801,14 @@ class Engine(QObject):
             if (not changed and now - state.get('last_visual_change', float('-inf')) < .75
                     and any(segment.line_height <= 12 for segment in scene.segments.values())):
                 changed = np.count_nonzero(different(preview, previous_preview, 32)) >= 4
+        follower, was_calm = getattr(self, 'follower', None), state.get('calm', True)
+        state['calm'] = not changed or local_change
+        if (changed and not first_frame and follower and self.settings.overlay.follow_content
+                # (With a video on the page looks are rare; a scroll changes far more than it.)
+                and (follower.due(PageFollower.area(state)) or not local_change and (core is None or was_calm))
+                and follower.look(PageFollower.area(state), fresh=.01) and 'settled' in state):
+            await self._scan_moved_page(state, bounds, core, title, np, hwnd)
+            return
         if changed and not first_frame and not local_change:
             # Most of the area keeps changing: a game or video, not a page
             # that scrolled once. Its text goes to the bundled reader.
@@ -855,6 +889,113 @@ class Engine(QObject):
                 for s in scene.segments.values()],
                 'scan_ms': round((time.monotonic() - started)*1000)})
 
+    async def _scan_moved_page(self, state, bounds, core, title, np, hwnd):
+        """A scan of a unit whose page has scrolled since the last one.
+
+        Overlays already went along (see `scrolling.py`). Only what came into
+        view is read, while the page still moves as well as when it stops.
+        """
+        if core is not None:
+            return  # The tiles of a screen share one reading: `_scan_moved_screen`.
+        if self.follower.settle(state):
+            state['preview'] = self._masked(self.preview_capture.capture(bounds).copy(), bounds)[0]
+            state['audit_at'] = time.monotonic()
+            state.pop('settled', None)
+        now = time.monotonic()
+        since = now - state.get('last_ocr', float('-inf'))
+        if state.get('pending_dirty') and (now - state['slid_at'] >= .04 or since >= .2):
+            await self._read_scene(state, bounds, core, np, now, hwnd)
+        self._schedule_moved(state, title, hwnd)
+
+    def _schedule_moved(self, state, title, hwnd):
+        """Translate what the scroll brought: all of it at once when it stops."""
+        now = time.monotonic()
+        if now < self.backoff:
+            return
+        stopped = now - state.get('slid_at', 0) >= .04 and not state.get('pending_dirty') and state.pop('unsettled', False)
+        if stopped and self.fast_watch and self.settings.provider == 'Built-in offline' and self.settings.stability_ms == 400:
+            waiting = {s.id for s in state['scene'].segments.values() if not s.is_shown and not s.view}
+            self._schedule_scene(state, state['bounds'], title, hwnd, now, early_ids=waiting, fresh_ids=waiting, scrolled=True)
+        self._schedule_scene(state, state['bounds'], title, hwnd, now)
+
+    async def _scan_moved_screen(self, plan, title, np, hwnd):
+        """Read what a scroll brought into view on a screen that has several tiles.
+
+        One look at the whole strip instead of one for each tile it crosses:
+        lines arrive whole, and all of them after a single reading.
+        """
+        for outer in {self.zone_states[index]['outer'] for index, _, _, core, _ in plan
+                      if core is not None and 'settled' in self.zone_states.get(index, {})}:
+            entries = [(self.zone_states[index], preview) for index, _, preview, _, _ in plan
+                       if self.zone_states.get(index, {}).get('outer') == outer and self.zone_states[index].get('image') is not None]
+            tiles = [state for state, _ in entries]
+            if outer not in self.follower.looks:
+                continue
+            unit = self.follower.screen(outer, tiles)
+            unit.setdefault('slid_at', time.monotonic())
+            known = [Rect(s['bounds'].x - outer.x + r.x, s['bounds'].y - outer.y + r.y, r.w, r.h) for s in tiles
+                     for r in [g.rect for g in s['scene'].segments.values() if not g.view] + s.get('ocr_lines', [])]
+            done = self.follower.settle(unit, known)
+            now = time.monotonic()
+            if unit['pending_dirty'] and (done or now - unit['slid_at'] >= .04 or now - unit.get('last_ocr', 0) >= .25):
+                strips, look = unit['pending_dirty'], self.follower.looks[outer]
+                unit['pending_dirty'], unit['last_ocr'] = [], now
+                travel, picture, found, values = unit.get('travel', 0), look.frame, [], []
+                for strip in strips:
+                    x, y = strip.x - outer.x, strip.y - outer.y
+                    async with self.ocr_lock:
+                        blocks = await self._get_ocr().read(picture[y:y + strip.h, x:x + strip.w])
+                        values += [Rect(x + l.rect.x, y + l.rect.y, l.rect.w, l.rect.h)
+                                   for l in list(getattr(self.ocr, 'last_lines', [])) + list(getattr(self.ocr, 'last_values', []))
+                                   if not l.text or readable_item(l.text)]
+                    found += [self._placed_block(block, x, y) for block in blocks]
+                strips = [Rect(s.x - outer.x, s.y - outer.y, s.w, s.h) for s in strips]
+                _, found, strips, values = self.follower.relocate(unit, picture, travel, found, strips, values)
+                places = [(self.follower.view(s)[0], s.get('travel', 0)) for s in tiles]  # (It may move on meanwhile.)
+                for state, (image, travel) in zip(tiles, places):
+                    if not any(s is state for s in self.zone_states.values()):
+                        return  # Watch was restarted meanwhile.
+                    bounds, core, own = state['bounds'], state['core'], []
+                    dx, dy = outer.x - bounds.x, outer.y - bounds.y
+                    for block in found:
+                        r = Rect(outer.x + block.rect.x, outer.y + block.rect.y, block.rect.w, block.rect.h)
+                        if core.x <= r.x + r.w // 2 < core.right and core.y <= r.y + r.h // 2 < core.bottom:
+                            origin, block = block._offset, self._placed_block(block, dx, dy)
+                            block._offset = origin[0] + dx, origin[1] + dy
+                            own.append((r, block))
+                    for r, _ in own:
+                        if r.intersect(bounds) != r:  # Longer than this tile: read again with more room.
+                            Engine._widen(state, r, r.h, now)
+                    own = [block for r, block in own if r.intersect(bounds) == r]
+                    here = Rect(core.x - outer.x, core.y - outer.y, core.w, core.h)
+                    areas = [Rect(a.x + dx, a.y + dy, a.w, a.h) for a in (s.intersect(here) for s in strips) if a.w and a.h]
+                    if own or areas:
+                        lines = [Rect(r.x + dx, r.y + dy, r.w, r.h) for r in values if r.overlap(here) > .5]
+                        await self._read_scene(state, bounds, core, np, now, hwnd, given=(
+                            image, travel, own, areas, lines))
+                self.follower.hand_over(outer)
+            if done and not unit['pending_dirty']:
+                self.follower.screens.pop(outer, None)
+                for state, preview in entries:
+                    if state.pop('settled', None) is not None:
+                        state['preview'] = self._masked(preview.copy(), state['core'])[0]
+                        state['audit_at'] = now
+            for state in tiles:
+                self._schedule_moved(state, title, hwnd)
+
+    @staticmethod
+    def _placed_block(block, dx, dy):
+        """A block of a partial picture in the coordinates of its unit."""
+        moved = replace(block, rect=Rect(dx + block.rect.x, dy + block.rect.y, block.rect.w, block.rect.h),
+            container=Rect(dx + block.container.x, dy + block.container.y,
+                block.container.w, block.container.h) if block.container else None,
+            icons=shifted(block.icons, dx, dy))
+        for attribute in ('_last_line', '_lines'):
+            if hasattr(block, attribute):
+                setattr(moved, attribute, getattr(block, attribute))
+        moved._offset = (dx, dy)  # Line rectangles stay crop-relative.
+        return moved
+
     @staticmethod
     def _watch_text_changed(state, latest=None):
         from .scene import _gray, crop
@@ -883,6 +1024,8 @@ class Engine(QObject):
         for segment in scene.segments.values():
             if segment.pixels is None:
                 continue
+            if segment.view and seen(segment.pixels, _gray(image), segment.rect, segment.line_height):
+                continue  # Cut by the edge of the area; the rest is as it was.
             if any(segment.rect.intersect(p).w * segment.rect.intersect(p).h >= segment.rect.w * segment.rect.h * .5
                    for p in protected):
                 continue
@@ -965,7 +1108,7 @@ class Engine(QObject):
                     segment.rect = moved
                     self.source_moved.emit(identifier, Rect(
                         bounds.x + moved.x, bounds.y + moved.y, moved.w, moved.h))
-        keys = {key for key in self.anchors.items if key in scene.segments and key not in verified}
+        keys = {key for key in self.anchors.items if key in scene.segments and key not in verified and not scene.segments[key].view}
         if not keys:
             return
         moved, _lost = self.anchors.update(image, bounds, keys=keys)
@@ -1075,7 +1218,7 @@ class Engine(QObject):
             Engine._watch_empty_rows(self, time.monotonic())
             zones = [state for state in self.zone_states.values()
                      if state['bounds'].w * state['bounds'].h <= 1_100_000
-                     and not state.get('protected')
+                     and not state.get('protected') and 'settled' not in state
                      and any(s.shown_key for s in state['scene'].segments.values())]
             if not zones:
                 suspects.clear()
@@ -1106,6 +1249,12 @@ class Engine(QObject):
                 baseline = old_preview if old_preview is not None else state.get('preview')
                 if baseline is not None and not previous and np.array_equal(preview, baseline):
                     continue
+                follower = getattr(self, 'follower', None)
+                if baseline is not None and follower and self.settings.overlay.follow_content:
+                    # A scroll first: searching for each text takes far longer.
+                    area = PageFollower.area(state)
+                    if follower.due(area) and follower.look(area, fresh=.01) or 'settled' in state:
+                        continue
                 frame, protected = self._masked(self.capture.capture(bounds).copy(), bounds)
             except OSError:
                 continue
@@ -1113,7 +1262,7 @@ class Engine(QObject):
                 continue
             gray = _gray(frame)
             for segment in list(scene.segments.values()):
-                if not segment.shown_key or segment.shown_key != segment.key or segment.pixels is None:
+                if not segment.shown_key or segment.shown_key != segment.key or segment.pixels is None or segment.view:
                     continue
                 current = crop(gray, segment.rect)
                 # An OCR reread can refine the line's bounds after the older
@@ -1192,8 +1341,10 @@ class Engine(QObject):
             if segment.ink is not None:
                 segment.ink = (move(segment.ink[0]), segment.ink[1])
             segment.votes = None
+        for segment, _ in state.get('away', {}).values():
+            move_segment(segment, dx, dy)
         state['ocr_lines'] = [move(r) for r in state.get('ocr_lines', [])]
-        for name in ('verified_rows', 'ocr_rows', 'confirm_frame', 'last_dirty', 'earlier', 'verify_at'):
+        for name in ('settled', 'aside', 'verified_rows', 'ocr_rows', 'confirm_frame', 'last_dirty', 'earlier', 'verify_at'):
             state.pop(name, None)
         state['preview'] = state['image'] = None  # Read the new area in full.
 
@@ -1323,8 +1474,12 @@ class Engine(QObject):
             self.film_until = now + 5  # A calm shot may follow.
         return self.fast_watch and (many(SCENERY) or now < getattr(self, 'film_until', 0))
 
-    async def _read_scene(self, state, bounds, core, np, now, hwnd=None):
-        """OCR the accumulated changed strips of one unit and reconcile."""
+    async def _read_scene(self, state, bounds, core, np, now, hwnd=None, given=None):
+        """OCR the accumulated changed strips of one unit and reconcile.
+
+        `given` is a reading made for several units at once: its picture, how
+        far the page had travelled, and the blocks, areas and lines in it.
+        """
         from .text import normalize
         scene = state['scene']
         image = state['image']
@@ -1341,6 +1496,9 @@ class Engine(QObject):
         if image is None:
             return
         blocks, areas, seen_lines = [], [], []
+        travel = state.get('travel', 0)
+        if given:
+            image, travel, blocks, areas, seen_lines = given
         for area in dirty:
             ox, oy = area.x - bounds.x, area.y - bounds.y
             relative = Rect(ox, oy, area.w, area.h)
@@ -1365,15 +1523,7 @@ class Engine(QObject):
                                for l in list(getattr(self.ocr, 'last_lines', [])) + list(getattr(self.ocr, 'last_values', []))
                                if not l.text or readable_item(l.text)]
             for block in recognized:
-                moved = replace(block,
-                    rect=Rect(ox + block.rect.x, oy + block.rect.y, block.rect.w, block.rect.h),
-                    container=Rect(ox + block.container.x, oy + block.container.y,
-                        block.container.w, block.container.h) if block.container else None,
-                    icons=shifted(block.icons, ox, oy))
-                for attribute in ('_last_line', '_lines'):
-                    if hasattr(block, attribute):
-                        setattr(moved, attribute, getattr(block, attribute))
-                moved._offset = (ox, oy)  # Line rectangles stay crop-relative.
+                moved = Engine._placed_block(block, ox, oy)
                 center_x = bounds.x + moved.rect.x + moved.rect.w // 2
                 center_y = bounds.y + moved.rect.y + moved.rect.h // 2
                 if core is not None and not (core.x <= center_x < core.right
@@ -1386,12 +1536,21 @@ class Engine(QObject):
                         and old.rect.overlap(moved.rect) > .65 for old in blocks):
                     continue
                 blocks.append(moved)
+        scrolled = now - state.get('slid_at', float('-inf')) < 1.5
+        if scrolled or state.get('travel', 0) != travel:
+            # The page went on while this picture of it was read.
+            image, blocks, areas, seen_lines = self.follower.relocate(state, image, travel, blocks, areas, seen_lines)
+            travel, scrolled = state.get('travel', 0), True
         state['ocr_lines'] = [r for r in state.get('ocr_lines', [])
             if not any(r.intersect(a).w * r.intersect(a).h >= r.w * r.h * .5 for a in areas)] + seen_lines
         blocks = scene.rejoined(blocks)
         blocks = reconcile_zone_blocks(self, state, bounds, blocks)
-        if core is not None and state.get('outer'):
+        if core is not None and state.get('outer') and not given:
             blocks = await Engine._whole_rows(self, state, bounds, core, blocks, now)
+            if state.get('travel', 0) != travel:
+                image, blocks, areas, _ = self.follower.relocate(state, image, travel, blocks, areas, [])
+        if any(segment.view for segment in scene.segments.values()):
+            blocks = self.follower.without_cut(state, blocks, image)
         blocks = scene.split_by_history(blocks)
         blocks = keep_unchanged_watch_lines(scene, blocks, image, np, state.get('verified_rows'))
         added, updated, moved_ids, removed, replaced = scene.reconcile(
@@ -1411,6 +1570,9 @@ class Engine(QObject):
                     rows[segment.id] = (segment.text, (rect, top, row.copy()))
         for segment_id in removed:
             self._retire_segment(state, segment_id, already_removed=True)
+        if scrolled:
+            for segment_id in updated:
+                scene.segments[segment_id].grown = float('-inf')  # The rest of it came into view; nobody types.
         for segment_id in replaced:
             # Entirely different words now: never leave the old Arabic on them.
             segment = scene.segments.get(segment_id)
@@ -1456,7 +1618,7 @@ class Engine(QObject):
                                  | {segment.id for segment in scene.segments.values()
                                     if segment.confirmed == now and not segment.is_shown and segment.agreed(now)},
                                  subtitle=urgent or (core is None and bounds.h <= 240 and bounds.w >= bounds.h * 2),
-                                 fresh_ids=set(added + replaced))
+                                 fresh_ids=set(added + replaced + (updated if scrolled else [])), scrolled=scrolled)
 
     def context_title(self, hwnd):
         active = active_window()
@@ -1477,7 +1639,7 @@ class Engine(QObject):
         self.anchors.items.pop(segment_id, None)
         self.removed.emit(segment_id)
 
-    def _schedule_scene(self, state, bounds, title, hwnd, now, early_ids=None, subtitle=False, fresh_ids=()):
+    def _schedule_scene(self, state, bounds, title, hwnd, now, early_ids=None, subtitle=False, fresh_ids=(), scrolled=False):
         scene = state['scene']
         base = max(.2, min(.8, self.settings.stability_ms / 1000))
         capacity = max(0, min(12, self.settings.max_regions) - len(self.jobs))
@@ -1489,13 +1651,16 @@ class Engine(QObject):
         else:
             ready = [segment for segment in scene.segments.values()
                      if segment.id in early_ids and not segment.pending_key
-                     and (not segment.shown_key or segment.key == segment.shown_key and not segment.is_shown or (self.fast_watch_removal
+                     and (not segment.shown_key or scrolled and not segment.is_shown and segment.id in fresh_ids
+                         or segment.key == segment.shown_key and not segment.is_shown or (self.fast_watch_removal
                          and segment.shown_key != segment.key
                          and not segment.shown_key.startswith(segment.key)
                          and not segment.key.startswith(segment.shown_key)))
                      and segment.retry_after <= now and '\n' not in segment.text
                      and (segment.agreed(now) or Engine._early_watch_text(segment, state['image'], subtitle, base, segment.id in fresh_ids)
                           or swap_numbers(segment.shown_source, segment.shown_arabic, segment.text))][:capacity]
+        if now - state.get('slid_at', float('-inf')) < .06:  # More of it may come into view with the next step.
+            ready = [segment for segment in ready if not PageFollower.at_edge(state, segment)]
         for segment in ready:
             reference = state.get('ocr_rows', {}).get(segment.id)
             evidence = (reference[1] if reference and reference[0] == segment.text
@@ -1581,6 +1746,15 @@ class Engine(QObject):
                 or self.app_blocks.blocked(source_window[0])):
             return
         verified_capture = evidence is not None
+        if state.get('slid_at', float('-inf')) > start - 1:
+            # The follower knows where the words are now, if they are still there.
+            self.follower.look(PageFollower.area(state), fresh=.012)
+            if scene.segments.get(segment.id) is not segment:
+                return
+            latest, gray = self.follower.view(state)
+            if gray is not None and segment.pixels is not None and seen(segment.pixels, gray, segment.rect, segment.line_height):
+                evidence, verified_capture, image = None, True, latest
+                state.get('verified_rows', {}).pop(segment.id, None)
         if evidence is not None:
             if segment.text[:6000] != source:
                 return
@@ -1659,8 +1833,9 @@ class Engine(QObject):
         # use the typical height of similar lines so sizes match line to line.
         result.line_height = typical_line_height(segment, scene.segments.values())
         result.line_pitch = neighboring_line_pitch(segment.rect, state.get('ocr_lines', ()))
-        if block.container:
-            c = block.container
+        placed = segment.block if segment.key == key else block  # (A scroll moved it along.)
+        if placed.container:
+            c = placed.container
             result.container = Rect(bounds.x + c.x, bounds.y + c.y, c.w, c.h)
         # Keep subtitles off neighbouring lines that are still being read.
         result.avoid_regions = [Rect(bounds.x + other.rect.x - 4, bounds.y + other.rect.y - 4,
@@ -1674,6 +1849,8 @@ class Engine(QObject):
         segment.shown_key, segment.shown_source, segment.shown_arabic = key, source, arabic
         segment.shown_icons = block.icons
         self.translated.emit(result)
+        if segment.view:
+            self.page_moved.emit({segment.id: PageFollower.placement(segment, bounds)})
         if self.settings.overlay.follow_content:
             current = image if verified_capture else state.get('image')
             if current is not None:
@@ -1915,7 +2092,7 @@ class Engine(QObject):
     async def _invalidate_source(self):
         await self._hide()
         self.tracker.clear()
-        self.zone_states.clear()
+        Engine._forget_zones(self)
         self.context = None
 
     async def _hide(self):
@@ -1958,7 +2135,7 @@ class Engine(QObject):
             # replace or retire that overlay; never remove it on pixels alone.
         return [key for key in lost if key.startswith('watch-')]
 
-    async def _follow_manual_sources(self, image, bounds, protected=()):
+    async def _follow_manual_sources(self, image, bounds, protected=(), cut=()):
         """Confirm a missing Quick source with OCR before removing its Arabic.
 
         Cursor hover, focus and pressed-button colours can all change pixels
@@ -1966,7 +2143,8 @@ class Engine(QObject):
         unchanged captures and successfully followed scrolling use no OCR.
         """
         from .text import normalize
-        keys = {key for key in self.anchors.items if key.startswith('manual')}
+        # (What an edge cuts was just checked by the part of it that shows.)
+        keys = {key for key in self.anchors.items if key.startswith('manual') and key not in cut}
         originals = {key: self.anchors.items[key] for key in keys}
         moved, lost = self.anchors.update(image, bounds, keys=keys)
         for key, _, rect in moved:
@@ -2003,10 +2181,15 @@ class Engine(QObject):
                 self.source_lost.emit(key)
 
     async def _anchor_loop(self):
-        previous = None
+        previous = watched = follower = None
+        checked = slid = failing = looked = float('-inf')
+        changes = getattr(self, 'changes', None)
         try:
+            if changes:
+                changes.start()  # Nothing is captured while Windows reports no change.
             while any(key.startswith('manual') for key in self.anchors.items):
-                await asyncio.sleep(max(.25, self.settings.scan_ms / 1000))
+                now = time.monotonic()
+                await asyncio.sleep(.01 if now - slid < .25 else .045)
                 if not self.settings.overlay.follow_content:
                     for key in list(self.anchors.items):
                         if key.startswith('manual'):
@@ -2028,13 +2211,52 @@ class Engine(QObject):
                     self.anchors.items.pop(key, None)
                     self.source_lost.emit(key)
                     break
-                preview, _ = self._masked(self.preview_capture.capture(bounds).copy(), bounds)
                 import numpy as np
-                if previous is None or previous.shape != preview.shape or np.count_nonzero(
-                        different(preview, previous, 12)) >= 3:
-                    previous = preview.copy()
-                    image, protected = self._masked(self.capture.capture(bounds).copy(), bounds)
-                    await self._follow_manual_sources(image, bounds, protected)
+                now = time.monotonic()
+                if follower is None or follower.bounds != bounds:
+                    follower, watched = QuickFollower(self, bounds), None
+                try:
+                    # Only the texts themselves are looked at often.
+                    rects = [item.rect for item in follower.anchors().values()]
+                    around = rects[0]
+                    for rect in rects:
+                        around = around.union(rect)
+                    around = around.intersect(bounds)
+                    still = watched is not None and watched[0] == around
+                    if not (still and changes and changes.quiet(around, looked)):
+                        looked = now
+                        small = self.capture.capture(around).copy() if around.w > 0 and around.h > 0 else None
+                        still = (still and small is not None
+                                 and watched[1].shape == small.shape and np.array_equal(watched[1], small))
+                    if not still or follower.last is None:
+                        image, protected = self._masked(self.capture.capture(bounds).copy(), bounds)
+                        missing = None
+                        if not protected:  # (Our own overlays in the picture: rows cannot be compared.)
+                            missing = follower.look(image)
+                        watched = (around, small) if small is not None and missing is None else None
+                        if missing is not None:
+                            slid = now
+                            previous = None  # Whatever else changed is checked once it stops.
+                            continue
+                    if now - checked < max(.25, self.settings.scan_ms / 1000) or now - slid < .1:
+                        continue
+                    checked = now
+                    preview, _ = self._masked(self.preview_capture.capture(bounds).copy(), bounds)
+                    if previous is None or previous.shape != preview.shape or np.count_nonzero(
+                            different(preview, previous, 12)) >= 3:
+                        previous = preview.copy()
+                        image, protected = self._masked(self.capture.capture(bounds).copy(), bounds)
+                        await self._follow_manual_sources(image, bounds, protected, follower.cut)
+                        watched = None
+                    failing = float('-inf')
+                except OSError:
+                    # The lock screen or a display change interrupts captures for a moment.
+                    if failing == float('-inf'):
+                        failing = now
+                    if now - failing > 5:
+                        raise
+                    follower = previous = None
+                    await asyncio.sleep(.25)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -2044,6 +2266,9 @@ class Engine(QObject):
                 if key.startswith('manual'):
                     self.source_lost.emit(key)
                     self.anchors.items.pop(key, None)
+        finally:
+            if changes and not self.watch:
+                changes.stop()
 
     def test_provider(self, text=None):
         self._submit(self._test(text))

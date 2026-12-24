@@ -421,6 +421,9 @@ class ArabicSurface(QWidget):
     def paintEvent(self, event):
         from PySide6.QtGui import QAbstractTextDocumentLayout, QPalette
         a, p = self.appearance, QPainter(self)
+        if getattr(self, 'rows', None):
+            top, bottom = self.rows
+            p.setClipRect(QRect(0, top, self.width(), max(0, bottom - top)))
         p.setRenderHint(QPainter.Antialiasing)
         background = QColor(a.background_color)
         background.setAlpha(round(a.background_opacity * 2.55))
@@ -477,7 +480,13 @@ class TranslationOverlay(ArabicSurface):
         self.closing = False
         self.collapsed = False
         self.zoomed = False
+        self.rows = None  # The part a scrolled page still shows, as (top, bottom).
         self.capture_excluded = exclude_capture(self)
+
+    def show_rows(self, rows):
+        if rows != self.rows:
+            self.rows = rows
+            self.update()
 
     def toggle_collapsed(self):
         if self.collapsed:
@@ -554,6 +563,9 @@ def reading_seconds(arabic):
     return max(4.0, min(60.0, 2.5 + words * .4))
 
 
+OUT_OF_VIEW = -20000
+
+
 class OverlayManager:
     def __init__(self, settings, report, on_remove=None):
         self.settings, self.report = settings, report
@@ -564,6 +576,7 @@ class OverlayManager:
         self.windows = {}
         self.retired = []
         self.controls = {}
+        self.parked = {}  # Text scrolled out of view: its overlay's place beside the text.
         self.dismissed = set()
         # None until the first overlay shows whether Windows honours capture
         # exclusion. When it does not, our overlays are visible to our own
@@ -611,8 +624,11 @@ class OverlayManager:
         return None
 
     def refresh_appearance(self):
-        for result in list(self.results.values()):
+        for key, result in list(self.results.items()):
+            parked = key in self.parked
             self.show(result, restyle=True)
+            if parked:
+                self.follow_page({key: (None, None)})
 
     @staticmethod
     def _overhang(icons, source, avoid, line, scale):
@@ -842,6 +858,7 @@ class OverlayManager:
         self.dismissed = {item for item in self.dismissed if item != key and not item.startswith(key + ':')}
 
     def remove(self, key, immediate=False, notify=True):
+        self.parked.pop(key, None)
         self.source_rects.pop(key, None)
         self.sources.pop(key, None)
         self.results.pop(key, None)
@@ -874,6 +891,43 @@ class OverlayManager:
                 overlay.close()
                 overlay.deleteLater()
             self.retired.clear()
+
+    def follow_page(self, moves):
+        """Take overlays along with a page that scrolled.
+
+        `moves` has for each its text's rectangle and the screen rows it may be
+        drawn on, or None where the text has left the view for now.
+        """
+        for key, (rect, rows) in moves.items():
+            overlay, old = self.windows.get(key), self.source_rects.get(key)
+            if not overlay or not old or overlay.closing:
+                continue
+            if rect is None:
+                if key not in self.parked:
+                    _, source = physical_to_logical(old)
+                    self.parked[key] = overlay.x() - source.x, overlay.y() - source.y
+                    overlay.move(overlay.x(), OUT_OF_VIEW)
+                    self.source_rects[key] = Rect(old.x, OUT_OF_VIEW, old.w, old.h)
+                    if key in self.controls:
+                        self.controls[key].follow_overlay()
+                continue
+            beside = self.parked.pop(key, None)
+            if beside is None:
+                self.follow_source(key, rect)
+            else:
+                _, source = physical_to_logical(rect)
+                overlay.move(source.x + beside[0], source.y + beside[1])
+                self.source_rects[key] = rect
+                if key in self.results:
+                    from dataclasses import replace
+                    self.results[key] = replace(self.results[key], rect=rect)
+            if rows and overlay.appearance.position == 'Replace':
+                line = lambda y: physical_to_logical(Rect(rect.x, y, rect.w, 1))[1].y - overlay.y()
+                rows = (line(rows[0]) if rows[0] is not None else 0, line(rows[1]) if rows[1] is not None else overlay.height())
+            else:
+                rows = None
+            overlay.show_rows(rows)
+        self._refresh_visible_rects()
 
     def follow_source(self, key, rect):
         overlay = self.windows.get(key)

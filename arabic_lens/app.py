@@ -139,6 +139,7 @@ class Application:
         self.engine.tested.connect(self.tested)
         self.engine.manual_failed.connect(self.manual_failed)
         self.engine.source_moved.connect(self.overlays.follow_source)
+        self.engine.page_moved.connect(self.page_moved)
         self.engine.source_lost.connect(lambda key: self.overlays.remove(key, immediate=True))
         self.engine.region_alive.connect(self.overlays.keep_alive_group)
         self.engine.diagnostics.connect(self.diagnostics)
@@ -740,6 +741,12 @@ class Application:
         active = active_window()
         source = window_identity(active[0]) if active else None
         self.schedule_capture(rect, active[2] if active else "", source)
+
+    def page_moved(self, moves):
+        self.overlays.follow_page(moves)
+        for key, (rect, _) in moves.items():
+            if rect is not None:
+                self.progress.move(key, rect)
 
     def remove_engine_group(self, key):
         self.overlays.remove_group(key, immediate=key.startswith('watch-') and self.engine.fast_watch_removal)

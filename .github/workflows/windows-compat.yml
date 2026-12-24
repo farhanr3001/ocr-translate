@@ -12,6 +12,7 @@ on:
       - tests/test_capture_exclusion_order.py
       - tools/overlay_exclusion_probe.py
       - tools/fullscreen_check.py
+      - tools/scroll_check.py
       - .github/workflows/windows-compat.yml
 permissions:
   contents: read
@@ -39,6 +40,37 @@ jobs:
         run: |
           try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host $_ }
           python tools/fullscreen_check.py (Join-Path $env:RUNNER_TEMP 'full')
+  scrolling:
+    # A real browser page under the wheel, with the previous release beside it.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: new
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.1.19
+          path: v0.1.19
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          architecture: x64
+      - run: python -m pip install -r new/requirements-dev.txt
+      - name: Scroll
+        shell: pwsh
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host $_ }
+          python new/tools/scroll_check.py (Join-Path $env:RUNNER_TEMP 'before') --source v0.1.19
+          python new/tools/scroll_check.py (Join-Path $env:RUNNER_TEMP 'before-full') --source v0.1.19 --full
+          python new/tools/scroll_check.py (Join-Path $env:RUNNER_TEMP 'full') --full
+          $full = $LASTEXITCODE
+          python new/tools/scroll_check.py (Join-Path $env:RUNNER_TEMP 'area')
+          if ($LASTEXITCODE -or $full) { throw 'Overlays did not follow the page' }
   packaged:
     # The packaged application itself: its reader, translator and overlay on a
     # real desktop of each Windows build.

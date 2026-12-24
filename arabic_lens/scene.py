@@ -117,6 +117,7 @@ class Segment:
     followed: float = float('-inf')  # When its words were last seen sliding over the screen.
     pending_key: str = ''
     seen_below: bool = False  # A read showed the area beneath its last line.
+    view: tuple | None = None  # The rows still in view when a scroll cut it at the edge.
     task: object = None
     failures: int = 0
     retry_after: float = 0.0
@@ -390,8 +391,8 @@ class TextScene:
         # Segments in the read areas, plus any that a freshly read block now
         # covers: OCR has just read those pixels too, so the block is the truth
         # there (a partly typed line beside its finished sentence is a ghost).
-        candidates = [s for s in self.segments.values() if self.in_areas(s, areas)
-                      or any(s.rect.overlap(block.rect) >= .5 for block in blocks)]
+        candidates = [s for s in self.segments.values() if not s.view and (self.in_areas(s, areas)
+                      or any(s.rect.overlap(block.rect) >= .5 for block in blocks))]
         pairs = []
         for segment in candidates:
             for index, block in enumerate(blocks):
