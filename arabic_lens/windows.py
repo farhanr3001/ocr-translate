@@ -172,8 +172,37 @@ def focus_chosen_window(hwnd):
     return int(user32.GetForegroundWindow() or 0) == hwnd
 
 
+user32.GetWindowLongW.argtypes = [W.HWND, C.c_int]
+user32.GetWindowLongW.restype = C.c_long
+user32.SetWindowLongW.argtypes = [W.HWND, C.c_int, C.c_long]
+user32.SetWindowLongW.restype = C.c_long
+user32.GetWindowDisplayAffinity.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+WS_EX_LAYERED = 0x00080000
+
+
 def exclude_capture(widget):
-    return bool(user32.SetWindowDisplayAffinity(int(widget.winId()), 0x11))
+    """Hide one of our windows from screen capture (including our own).
+
+    Order matters. Windows builds before about 23H2 refuse this (error 8,
+    ERROR_NOT_ENOUGH_MEMORY) for a layered window that has not been drawn yet,
+    which is every translucent Qt window at creation. They accept it for an
+    ordinary window and keep it once the window becomes layered, so the layered
+    style is set aside for the call and then restored. Same path on every PC.
+    """
+    hwnd = int(widget.winId())
+    style = user32.GetWindowLongW(hwnd, -20)
+    layered = bool(style & WS_EX_LAYERED)
+    if layered:
+        user32.SetWindowLongW(hwnd, -20, style & ~WS_EX_LAYERED)
+    accepted = bool(user32.SetWindowDisplayAffinity(hwnd, 0x11))
+    if layered:
+        user32.SetWindowLongW(hwnd, -20, style)
+        # Read back after restoring: only a window that is still excluded in
+        # its final form may be placed over the text it covers.
+        affinity = W.DWORD()
+        accepted = (accepted and bool(user32.GetWindowDisplayAffinity(hwnd, C.byref(affinity)))
+                    and affinity.value == 0x11)
+    return accepted
 
 
 def set_startup(enabled):
