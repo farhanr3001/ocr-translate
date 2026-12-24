@@ -151,9 +151,10 @@ PLAINER = [
     (re.compile(r'\b(?i:supply|supplies) chest(s?)\b'), r'supplies crate\1'),
     (re.compile(r'\b((?i:open|unlock|loot|search|find|locked|wooden|hidden|storage|loot))((?: (?:the|a|an|this|that|your|every|each))?) chest(s?)\b'), r'\1\2 crate\3'),
     (re.compile(r'\b((?i:the|your|any|some|more|all|their|our|this|that|of|for|new|rare|epic)) loot\b(?! (?:the|a|box))'), r'\1 spoils'),
+    (re.compile(r'\b[Ww]ith ((?:your|the|a|an) [a-z]+(?: [a-z]+)?) equipped\b'), r'After equipping \1'),
     (re.compile(r'(?<!and )\b[Hh]old(?= (?:F1?\d|[A-Z0-9\ue000-\ue007]{1,2}|SHIFT|CTRL|ALT|TAB|SPACE|ESC|LMB|RMB|[LR][123BT]) and [a-z])'), 'Press and hold'),
     (re.compile(r'\bby holding(?= (?:F1?\d|[A-Z0-9\ue000-\ue007]{1,2}|SHIFT|CTRL|ALT|TAB|SPACE|ESC|LMB|RMB|[LR][123BT])\b)'), 'by pressing and holding'),
-    (re.compile(r'(?<=[A-Z0-9\ue000-\ue007\]] to aim)(?= (?:while|when|at|before|and)\b)'), ' the weapon'),
+    (re.compile(r'(?<=[A-Z0-9\ue000-\ue007\]] to aim)(?= (?:while|when|at|before|and)\b|[.!]?$)'), ' the weapon'),
 ]
 
 

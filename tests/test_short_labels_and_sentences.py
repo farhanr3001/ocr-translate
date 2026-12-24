@@ -99,6 +99,8 @@ def test_calendar_lines_need_no_model(text, arabic):
     ('My chest hurts', 'My chest hurts'), ('Share your loot', 'Share your spoils'), ('Loot the body', 'Loot the body'),
     ('Hold F2 and select the slot', 'Press and hold F2 and select the slot'), ('Hold on and wait', 'Hold on and wait'),
     ('Press and hold F2 and select it', 'Press and hold F2 and select it'),
+    ('With a bow equipped, press Q to aim.', 'After equipping a bow, press Q to aim the weapon.'),
+    ('With your pickaxe equipped, press E', 'After equipping your pickaxe, press E'),
     ('Press CTRL to aim at it', 'Press CTRL to aim the weapon at it'), ('I want to aim at it', 'I want to aim at it')])
 def test_game_words_are_said_plainly(text, plain):
     from arabic_lens.phrases import plainer
