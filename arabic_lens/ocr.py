@@ -129,7 +129,9 @@ class WindowsOcrProvider:
             tokens = [word.text for word in words]
             block = TextBlock(repair_reading(clean_source_text(' '.join(tokens))),
                 Rect(round(x / scale), round(y / scale), round((right - x) / scale), round((bottom - y) / scale)),
-                standalone=standalone, container=converted)
+                standalone=standalone, container=converted,
+                words=tuple((word.text, (box.x - x) / max(1, right - x), (box.x + box.width - x) / max(1, right - x))
+                            for word, box in zip(words, boxes)))
             lines.append(block)
             uncertain = [i for i, word in enumerate(tokens) if i and UNCLEAR_CLOCK.fullmatch(word)
                          and tokens[i - 1].casefold() in ('at', 'before', 'after', 'until', 'from', 'by')]
@@ -239,14 +241,17 @@ class OcrService:
             # audits below exist for what Windows OCR leaves out.
             lines = await self.provider.recognize_moving(image, self.provider.still_scale(image) if stand_in else scale)
             if lines is not None:
-                self.last_lines = lines
+                from .icons import find_icons
+                self.last_lines = find_icons(image, lines, moving=moving)
                 self.last_values = [TextBlock('', r) for r in self.provider.last_values]
-                return [b for b in self._group(lines, manual) if not self.text_filter.reason(b, manual)]
+                return [b for b in self._group(self.last_lines, manual) if not self.text_filter.reason(b, manual)]
         self.last_lines = await self.provider.recognize(image)
         self.last_values = [TextBlock('', r) for r in getattr(self.provider, 'last_values', [])]
+        from .icons import find_icons
         if not audit:
             from .compact_text import recover_compact_labels
             await recover_compact_labels(self.provider, image, self.last_lines)
+            self.last_lines = find_icons(image, self.last_lines)
             return [b for b in self._group(self.last_lines, manual) if not self.text_filter.reason(b, manual)]
         # Audit changed crops even when the first pass found some text. Finding
         # a paragraph says nothing about whether nearby small labels were read.
@@ -301,6 +306,8 @@ class OcrService:
                     recovered += 1
         from .small_text import recover_small_rows
         small_rows = await recover_small_rows(self.provider, image, self.last_lines, self.last_values)
+        # Last, and from the original pixels: the passes above read enlarged gray copies.
+        self.last_lines = find_icons(image, self.last_lines)
         blocks = self._group(self.last_lines, manual)
         accepted = [b for b in blocks if not self.text_filter.reason(b, manual)]
         self.last_audit = {'lines': len(self.last_lines), 'accepted': len(accepted),

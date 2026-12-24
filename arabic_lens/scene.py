@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from .anchors import VisualAnchors
+from .icons import joined, same_icons, shifted
 from .models import Rect, TextBlock
 from .readings import (Votes, background_moves, believable, ink_of, ink_remains, numbers, quality, refine_ink,
                        same_line_reread, words_remain, worse_reread)
@@ -104,6 +105,9 @@ class Segment:
     shown_key: str = ''
     shown_source: str = ''
     shown_arabic: str = ''
+    shown_icons: tuple = ()
+    icons_at: Rect | None = None  # Its own place when its icons were cut out.
+    icon_misses: int = 0  # Consecutive reads without the icon seen before.
     votes: Votes | None = None  # Readings since the scenery behind it began moving.
     misses: int = 0  # Consecutive reads that did not find these words.
     doubted: str = ''  # A changed number seen once over moving scenery.
@@ -120,6 +124,36 @@ class Segment:
     @property
     def text(self):
         return self.block.text
+
+    @property
+    def is_shown(self):
+        """Whether the overlay has these words, and these icons between them."""
+        return self.key == self.shown_key and self.block.icons == self.shown_icons
+
+    def icons_remain(self, image, still=False):
+        """Whether its icons are still drawn where they were cut out."""
+        at = self.icons_at or self.rect
+        for icon in shifted(self.block.icons, self.rect.x - at.x, self.rect.y - at.y):
+            before, now = _gray(icon.picture[:, :, :3]), _gray(crop(image, icon.rect))
+            if now is None or before.shape != now.shape or not (
+                    VisualAnchors.identical(now, before) or not still and words_remain(before, now, icon.rect.h)):
+                return False
+        return True
+
+    def steady_icons(self, block, latest, same_words, image):
+        """The icons to go with `block`, the wording chosen after this read.
+
+        The first picture of an icon stays while the same one is on screen, so
+        scenery shining through it does not redraw the overlay on every read.
+        """
+        seen = latest.icons if normalize(latest.text) == normalize(block.text) else ()
+        old = self.block.icons
+        if same_words and old:
+            if seen and same_icons(old, seen) or not seen and (self.icons_remain(image) or not self.icon_misses):
+                self.icon_misses = 0 if seen else self.icon_misses + 1
+                return old
+        self.icons_at, self.icon_misses = latest.rect, 0
+        return seen if seen or same_words else block.icons
 
     def remains(self, image):
         """Whether these words are still drawn here, whatever moved behind them."""
@@ -258,8 +292,11 @@ class TextScene:
                 for line in part[1:]:
                     rect = rect.union(line.rect)
                 rect = Rect(rect.x + dx, rect.y + dy, rect.w, rect.h)
-                piece = TextBlock(' '.join(line.text for line in part), rect, block.confidence,
-                    block.standalone, block.container)
+                piece = TextBlock(part[0].text, rect, block.confidence,
+                    block.standalone, block.container, icons=part[0].icons)
+                for line in part[1:]:
+                    piece.text, piece.icons = joined(piece, line)
+                piece.icons = shifted(piece.icons, dx, dy)
                 piece._lines = part
                 piece._last_line = part[-1]
                 piece._offset = (dx, dy)
@@ -318,7 +355,7 @@ class TextScene:
                 # The reader's box differs by a few pixels from look to look;
                 # the letters did not move, so neither may the overlay.
                 block = blocks[index] = self._placed(block, TextBlock(
-                    block.text, segment.rect, block.confidence, block.standalone, block.container))
+                    block.text, segment.rect, block.confidence, block.standalone, block.container, icons=block.icons))
             if segment.rect != block.rect:
                 shift = abs(segment.rect.x - block.rect.x) > 2 or abs(segment.rect.y - block.rect.y) > 2
                 if shift and key == segment.key:
@@ -329,7 +366,7 @@ class TextScene:
                 segment.misses += 1
                 continue  # Scenery garbled this look; the letters themselves are intact.
             segment.misses = 0
-            before = segment.key
+            before, latest = segment.key, block
             segment.hear(key, now)
             if self._vote(segment, block, key, image):
                 block = segment.votes.block(segment.votes.winner(segment.key))
@@ -350,6 +387,7 @@ class TextScene:
                 segment.changed = now
                 segment.votes = None
                 updated.append(segment_id)
+            block.icons = segment.steady_icons(block, latest, key == before, image)
             segment.block = block
             segment.rect = block.rect
             segment.line_height = first_line_height(block)
@@ -386,7 +424,7 @@ class TextScene:
             pixels = _gray(crop(image, block.rect))
             segment = Segment(self._new_id(), block, block.rect, normalize(block.text), now, now,
                 first_line_height(block), pixels.copy() if pixels is not None else None,
-                seen_below=self._seen_below(block, areas))
+                seen_below=self._seen_below(block, areas), icons_at=block.rect)
             segment.hear(segment.key, now)
             segment.remember_ink(image, False)
             self.segments[segment.id] = segment
@@ -408,7 +446,7 @@ class TextScene:
         """The chosen reading's words at the place the line was just seen."""
         if chosen is latest:
             return latest
-        result = TextBlock(chosen.text, latest.rect, latest.confidence, latest.standalone, latest.container)
+        result = TextBlock(chosen.text, latest.rect, latest.confidence, latest.standalone, latest.container, icons=chosen.icons)
         for attribute in ('_last_line', '_lines', '_offset'):
             if hasattr(latest, attribute):
                 setattr(result, attribute, getattr(latest, attribute))
@@ -449,7 +487,7 @@ class TextScene:
         """
         ready = []
         for segment in self.segments.values():
-            if not segment.key or segment.key == segment.shown_key or segment.key == segment.pending_key:
+            if not segment.key or segment.is_shown or segment.key == segment.pending_key:
                 continue
             if segment.agreed(now) and now >= segment.retry_after:
                 ready.append(segment)

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
+from .icons import PICTURE
 from .indic_digits import DigitReader
 from .models import Rect, TextBlock
 
@@ -229,7 +230,8 @@ class LatinReader:
             return [], 0.0
         letters = [glyph for glyph in glyphs if glyph[0] != ' ']
         certainty = float(np.mean([glyph[1] for glyph in letters])) if letters else 0.0
-        if any(ord(glyph[0]) > 0x24f and glyph[0] not in '‘’“”–—…•·€™' for glyph in letters):
+        # A round button comes back as "③" or "Ⓐ": a picture in English text.
+        if any(ord(glyph[0]) > 0x24f and glyph[0] not in '‘’“”–—…•·€™' and not PICTURE.match(glyph[0]) for glyph in letters):
             return [], 0.0  # Chinese and other scripts: a picture taken for text.
         body = full_line(''.join(glyph[0] for glyph in letters), tight(image, rect), rect)
         words, word = [], []

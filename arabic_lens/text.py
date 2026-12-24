@@ -46,7 +46,7 @@ def clean_source_text(text):
         head = re.match(r'^\s*[•●▪·*\-–]\s+(?=\S)', line)
         start = head.end() if head else 0
         body = re.sub(r'(?:(?<=\s)|^)[•●▪■□◆◇★☆♦♥❤✓✔✗✘™®©°¤§¶†‡※◎○◉⬤�]+(?=\s|$)', ' ', line[start:])
-        body = re.sub('[\U0001F000-\U0001FAFF☀-➿️‍]+', ' ', body)
+        body = re.sub('[\U0001F000-\U0001FAFF☀-➿①-⓿️‍]+', ' ', body)
         return line[:start] + re.sub(r'[ \t]{2,}', ' ', body).strip(' \t')
     return '\n'.join(clean_line(line) for line in text.split('\n'))
 
@@ -299,6 +299,7 @@ def _same_arabic_column(block, line):
 
 def group_lines(lines, area_width=None):
     """Join vertically adjacent lines in the same column, never individual words."""
+    from .icons import joined
     blocks = []
     widths = column_widths(lines)
     for line in sorted(lines, key=lambda b: (b.rect.y, b.rect.x)):
@@ -343,7 +344,7 @@ def group_lines(lines, area_width=None):
                 break
         if best:
             best.standalone = False
-            best.text += " " + line.text
+            best.text, best.icons = joined(best, line)
             best.rect = best.rect.union(line.rect)
             best._line_height = line.rect.h
             best._last_line = line
@@ -351,7 +352,7 @@ def group_lines(lines, area_width=None):
             if best.confidence is not None and line.confidence is not None:
                 best.confidence = min(best.confidence, line.confidence)
         else:
-            block = TextBlock(line.text, line.rect, line.confidence, line.standalone, line.container)
+            block = TextBlock(line.text, line.rect, line.confidence, line.standalone, line.container, icons=line.icons)
             block._last_line = line
             block._lines = [line]
             blocks.append(block)

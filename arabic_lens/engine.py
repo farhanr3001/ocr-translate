@@ -13,6 +13,7 @@ from .text import TextFilterService, belongs_to_region
 from .detection import TextRegionDetector, RegionTracker
 from .app_catalog import AppBlockService
 from .anchors import VisualAnchors
+from .icons import mark, plain, shifted
 from .languages import source_of
 from .scene import TextScene
 from .screen_changes import ScreenChanges
@@ -249,6 +250,8 @@ def keep_unchanged_watch_lines(scene, blocks, image, np, verified=None):
                         and abs(block.rect.y - reference.y) <= max(3, reference.h * .4))
             if not (repeated or fragment):
                 continue
+            if repeated and block.icons and not segment.block.icons:
+                continue  # The same words, but only this read saw their icon.
             if segment.id not in unchanged:
                 current = crop(image, segment.rect)
                 unchanged[segment.id] = (current is not None and segment.pixels is not None
@@ -784,9 +787,11 @@ class Engine(QObject):
                    for p in protected):
                 continue
             current = _gray(crop(image, segment.rect))
-            if current is not None and not blank(current) and VisualAnchors.identical(current, segment.pixels):
-                continue
-            if locate(segment, image) is not None:
+            if (current is not None and not blank(current) and VisualAnchors.identical(current, segment.pixels)
+                    and segment.icons_remain(image, still=True)):
+                continue  # (One changed button is too little to notice in a long line.)
+            found = locate(segment, image)
+            if found is not None and (found != segment.rect or not segment.block.icons):
                 continue  # Same words, moved: anchors/next read handle it.
             stale.append(Rect(bounds.x, bounds.y + segment.rect.y - 6, bounds.w, segment.rect.h + 12).intersect(bounds))
         state['audit_at'] = now
@@ -1009,7 +1014,8 @@ class Engine(QObject):
                 moved = replace(block,
                     rect=Rect(ox + block.rect.x, oy + block.rect.y, block.rect.w, block.rect.h),
                     container=Rect(ox + block.container.x, oy + block.container.y,
-                        block.container.w, block.container.h) if block.container else None)
+                        block.container.w, block.container.h) if block.container else None,
+                    icons=shifted(block.icons, ox, oy))
                 for attribute in ('_last_line', '_lines'):
                     if hasattr(block, attribute):
                         setattr(moved, attribute, getattr(block, attribute))
@@ -1080,7 +1086,7 @@ class Engine(QObject):
             self._schedule_scene(state, bounds, title=self.context_title(hwnd), hwnd=hwnd,
                                  now=now, early_ids=set(added + replaced + (updated if self.fast_watch_removal else []))
                                  | {segment.id for segment in scene.segments.values()
-                                    if segment.confirmed == now and segment.key != segment.shown_key and segment.agreed(now)},
+                                    if segment.confirmed == now and not segment.is_shown and segment.agreed(now)},
                                  subtitle=urgent or (core is None and bounds.h <= 240 and bounds.w >= bounds.h * 2),
                                  fresh_ids=set(added + replaced))
 
@@ -1115,7 +1121,7 @@ class Engine(QObject):
         else:
             ready = [segment for segment in scene.segments.values()
                      if segment.id in early_ids and not segment.pending_key
-                     and (not segment.shown_key or (self.fast_watch_removal
+                     and (not segment.shown_key or segment.key == segment.shown_key and not segment.is_shown or (self.fast_watch_removal
                          and segment.shown_key != segment.key
                          and not segment.shown_key.startswith(segment.key)
                          and not segment.key.startswith(segment.shown_key)))
@@ -1174,9 +1180,10 @@ class Engine(QObject):
                 return
             # A running counter or clock keeps its wording: change the digits
             # of the Arabic on screen at once instead of translating again.
-            swapped = swap_numbers(segment.shown_source, segment.shown_arabic, source) if segment.shown_key else None
+            swapped = (swap_numbers(segment.shown_source, segment.shown_arabic, source)
+                       if segment.shown_key and len(segment.shown_icons) == len(block.icons) else None)
             arabic, cached = (swapped, True) if swapped else await Engine._translate_progress(
-                self, source, segment.id, physical, source_window)
+                self, mark(source, block.icons), segment.id, physical, source_window)
             if early and not swapped:
                 # A line that ends a sentence is complete. Anything else may
                 # still be being typed: look again a moment after it was read.
@@ -1270,10 +1277,10 @@ class Engine(QObject):
                 return
             if segment.shown_key and similarity(segment.shown_key, segment.key) >= similarity(key, segment.key):
                 return
-        self.store.record(source, arabic, title)
+        self.store.record(source, plain(arabic), title)
         rect = Rect(bounds.x + segment.rect.x, bounds.y + segment.rect.y, segment.rect.w, segment.rect.h)
         result = Translation(segment.id, source, arabic, rect, title, cached,
-            round((time.monotonic() - start) * 1000))
+            round((time.monotonic() - start) * 1000), icons=block.icons)
         result.source_window = source_window
         # One font reads 12-16 px tall in OCR boxes depending on its letters;
         # use the typical height of similar lines so sizes match line to line.
@@ -1292,6 +1299,7 @@ class Engine(QObject):
             from .appearance import sample_cell_style
             result.style_hint = sample_cell_style(image, block)
         segment.shown_key, segment.shown_source, segment.shown_arabic = key, source, arabic
+        segment.shown_icons = block.icons
         self.translated.emit(result)
         if self.settings.overlay.follow_content:
             current = image if verified_capture else state.get('image')
@@ -1455,7 +1463,7 @@ class Engine(QObject):
                 box = block.rect
                 physical = Rect(rect.x+box.x,rect.y+box.y,box.w,box.h)
                 try:
-                    arabic, cached = await Engine._translate_progress(self,source,key,physical,source_window)
+                    arabic, cached = await Engine._translate_progress(self,mark(source, block.icons),key,physical,source_window)
                 except TranslationError as exc:
                     self._report(exc)
                     failures.append(exc.code)
@@ -1463,7 +1471,7 @@ class Engine(QObject):
                     continue
                 if not source_window_current(source_window):
                     return
-                self.store.record(source, arabic, title)
+                self.store.record(source, plain(arabic), title)
                 box = block.rect
                 physical = Rect(rect.x + box.x, rect.y + box.y, box.w, box.h)
                 key = 'manual' if index == 0 else f'manual:{index}'
@@ -1481,7 +1489,8 @@ class Engine(QObject):
                         self.anchors.add(tracked, image, box, float('inf'), capture_bounds=rect)
                     else:
                         physical = anchor.rect
-                result = Translation(key, source, arabic, physical, title, cached, round((time.monotonic() - started) * 1000))
+                result = Translation(key, source, arabic, physical, title, cached, round((time.monotonic() - started) * 1000),
+                    icons=block.icons)
                 result.source_window = source_window
                 from .scene import first_line_height
                 heights = sorted(first_line_height(b) for b in blocks)
