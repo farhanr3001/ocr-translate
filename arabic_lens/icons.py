@@ -144,9 +144,22 @@ def _apart(region, rows):
     The background is judged only from the bands above and below the letters.
     """
     band = np.concatenate([region[:rows].reshape(-1, 3), region[-rows:].reshape(-1, 3)])
-    ground = np.median(band, axis=0)
-    uneven = float(np.percentile(np.abs(band - ground).max(axis=1), 80))
-    return np.abs(region - ground).max(axis=2), uneven
+    band = band[::max(1, len(band) // 400) | 1]  # Enough to know a background by.
+    ground = np.sort(band, axis=0)[len(band) // 2]
+    return _most(region - ground), _share(_most(band - ground), .8)
+
+
+def _most(change):
+    """The largest change among the three colours."""
+    change = np.abs(change)
+    return np.maximum(np.maximum(change[..., 0], change[..., 1]), change[..., 2])
+
+
+def _share(values, share):
+    """np.percentile without its overhead, which was most of the search."""
+    values = values.ravel()
+    place = int(share * (len(values) - 1))
+    return float(np.partition(values, place)[place])
 
 
 def _chroma(region, where):
@@ -154,8 +167,8 @@ def _chroma(region, where):
     lettering cancel out over three pixels."""
     if not where.any():
         return 0.0
-    even = cv2.blur(region.astype(np.float32), (3, 1))
-    return float(np.median(np.ptp(even[where], axis=1)))
+    even = cv2.blur(region.astype(np.float32), (3, 1))[where]
+    return _share(np.maximum(np.maximum(even[:, 0], even[:, 1]), even[:, 2]) - np.minimum(np.minimum(even[:, 0], even[:, 1]), even[:, 2]), .5)
 
 
 def _cut(image, x0, y0, x1, y1):
@@ -174,7 +187,7 @@ def _measure(image, words):
         if region.shape[0] < 10 or region.shape[1] < 4:
             continue
         apart, uneven = _apart(region, max(2, spare // 2))
-        contrast = float(np.percentile(apart, 96))
+        contrast = _share(apart, .96)
         if contrast < 40 or uneven > contrast * .5:
             continue
         ink = (apart > contrast * .5).astype(np.uint8)
@@ -253,7 +266,8 @@ def _blobs(image, kind, left, right, most_uneven=1.0):
     for group in groups:
         x, y = min(p[0] for p in group), min(p[1] for p in group)
         w, h = max(p[0] + p[2] for p in group) - x, max(p[1] + p[3] for p in group) - y
-        own = np.isin(labels[y:y + h, x:x + w], [p[4] for p in group])
+        inside = labels[y:y + h, x:x + w]
+        own = inside == group[0][4] if len(group) == 1 else np.isin(inside, [p[4] for p in group])
         strong = not kind.tinted and h >= cap * .72 and uneven < kind.contrast * .1
         blobs.append(_Blob(Rect(x0 + x, y0 + y, w, h), max(p[2] * p[3] for p in group) / (w * h), own,
                            apart[y:y + h, x:x + w], limit,
