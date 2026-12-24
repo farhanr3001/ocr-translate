@@ -83,6 +83,19 @@ def test_the_line_ruled_under_a_heading_is_not_part_of_it():
     assert 36 <= box.x <= 42 and box.bottom <= 38
 
 
+def test_the_first_letter_after_a_symbol_belongs_to_its_word():
+    """The reader marks the middle of a letter; a symbol at the start of the
+    line used to leave half a "C" uncovered beside the translation."""
+    from arabic_lens.bundled_reader import LatinReader
+    image = np.full((70, 420, 3), 25, np.uint8)
+    cv2.fillPoly(image, [np.array([[30, 18], [42, 34], [30, 50], [18, 34]])], (230, 230, 230))
+    cv2.putText(image, 'Cleaning the oven', (62, 44), cv2.FONT_HERSHEY_COMPLEX, .9, (240, 240, 240), 1, cv2.LINE_AA)
+    start = 55 + int(np.flatnonzero((image[:, 55:] > 90).any(axis=(0, 2)))[0])
+    words, _ = LatinReader().read_line(image, Rect(8, 10, 360, 48))
+    first = next(rect for text, rect in words if text.endswith('leaning'))
+    assert abs(first.x - start) <= 2
+
+
 def picture(x=60, y=30, text='Press to continue'):
     image = np.full((100, 500, 4), 40, np.uint8)
     cv2.putText(image, text, (x, y + 20), 0, .8, (240, 240, 240, 255), 2, cv2.LINE_AA)

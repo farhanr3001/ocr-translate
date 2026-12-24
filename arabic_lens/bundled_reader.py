@@ -282,7 +282,8 @@ class LatinReader:
         certainty = float(np.mean([glyph[1] for glyph in letters])) if letters else 0.0
         if any(foreign(glyph[0]) and glyph[0] != UNREAD_PICTURE for glyph in letters):
             return [], 0.0  # Chinese and other scripts: a picture taken for text.
-        body = full_line(''.join(glyph[0] for glyph in letters), tight(image, rect), rect)
+        ink, columns = tight_ink(image, rect)
+        body = full_line(''.join(glyph[0] for glyph in letters), ink, rect)
         words, word = [], []
         for glyph in glyphs + [[' ', 1.0, 1.0, 1.0]]:
             if glyph[0] != ' ':
@@ -297,9 +298,16 @@ class LatinReader:
         if words and abs(words[0][1].x - body.x) <= near:
             text, r = words[0]
             words[0] = text, Rect(body.x, r.y, max(2, r.right - body.x), r.h)
+        elif words:  # Something else stands before it, such as a symbol.
+            text, r = words[0]
+            edge = rect.x + letter_edge(columns, r.x - rect.x, -1, body.h)
+            words[0] = text, Rect(edge, r.y, max(2, r.right - edge), r.h)
         if words and abs(words[-1][1].right - body.right) <= near:
             text, r = words[-1]
             words[-1] = text, Rect(r.x, r.y, max(2, body.right - r.x), r.h)
+        elif words:
+            text, r = words[-1]
+            words[-1] = text, Rect(r.x, r.y, max(2, rect.x + letter_edge(columns, r.right - 1 - rect.x, 1, body.h) - r.x), r.h)
         return without_marker(words), certainty
 
     def lines(self, image, scale=.67):
@@ -469,6 +477,19 @@ def _widest_gap(ink, start, stop):
     return left + 1, left + gap
 
 
+def letter_edge(ink, position, step, height):
+    """Where the letter marked at `position` ends, going left (-1) or right."""
+    start = min(max(int(position), 0), len(ink) - 1)
+    x = edge = start
+    while 0 <= x < len(ink) and abs(x - edge) <= max(1, height * .06):
+        if ink[x]:
+            edge = x
+        x += step
+    if abs(edge - start) > height * .8:
+        edge = start  # Grown into something that is not this letter.
+    return edge if step < 0 else edge + 1
+
+
 def _far_end(ink, position, step, height):
     """Where the ink that starts at `position` ends, across digit spacing."""
     x = edge = min(max(int(position), 0), len(ink) - 1)
@@ -534,6 +555,11 @@ def merge_latin(arabic, latin, word_gap=.02):
 
 def tight(image, rect):
     """The letters' own rectangle inside a detected line."""
+    return tight_ink(image, rect)[0]
+
+
+def tight_ink(image, rect):
+    """The letters' own rectangle, and which columns of the line hold ink."""
     pixels = image[rect.y:rect.bottom, rect.x:rect.right, :3]
     size = max(5, min(25, rect.h // 2 | 1))
     kernel = np.ones((size, size), np.uint8)
@@ -554,8 +580,9 @@ def tight(image, rect):
     rows = np.flatnonzero(ink.sum(axis=1) >= 2)
     columns = np.flatnonzero(ink.sum(axis=0) >= 2)
     if rows.size < 4 or columns.size < 4:
-        return rect
-    return Rect(rect.x + int(columns[0]), rect.y + int(rows[0]), int(columns[-1] - columns[0]) + 1, int(rows[-1] - rows[0]) + 1)
+        return rect, ink.any(axis=0)
+    own = Rect(rect.x + int(columns[0]), rect.y + int(rows[0]), int(columns[-1] - columns[0]) + 1, int(rows[-1] - rows[0]) + 1)
+    return own, ink.any(axis=0)
 
 
 def full_line(text, ink, found):
