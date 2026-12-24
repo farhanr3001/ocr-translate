@@ -34,6 +34,10 @@ KEY = re.compile('[A-Za-z0-9]|[A-Z][0-9]{1,2}|[LRZ][TBSLR123]|(?i:tab|alt|esc|de
 # Numbers and punctuation stand for themselves: "(5)", "250", "&", "...".
 ORDINARY = re.compile(r'[\W\d]*\d[\W\d]+|[\W\d]+\d[\W\d]*|[&+/\-=–—.,:;!?…"\'‘’“”%$£€#*•·<>()،؛؟]+')
 BUTTON_VERB = re.compile('press|hold|holding|tap|click|push|hit|use', re.I)
+# Before a single sign these ask for a button as well: "Turn (stick) to".
+PROMPT_VERB = re.compile(BUTTON_VERB.pattern + '|pressing|tapping|clicking|using|turn|rotate|move|pull', re.I)
+# What an emoji without letters in it is read as. A look at the ink decides.
+STRAY = re.compile('[*"“”‘’\'«»•·…^~=%<>]{1,3}')
 SENTENCE_WORDS = frozenset('a an the to for and or of on in at with from by you your i my is are it this that will can when until while then if not'.split())
 
 
@@ -250,9 +254,10 @@ def _blobs(image, kind, left, right, most_uneven=1.0):
         x, y = min(p[0] for p in group), min(p[1] for p in group)
         w, h = max(p[0] + p[2] for p in group) - x, max(p[1] + p[3] for p in group) - y
         own = np.isin(labels[y:y + h, x:x + w], [p[4] for p in group])
+        strong = not kind.tinted and h >= cap * .72 and uneven < kind.contrast * .1
         blobs.append(_Blob(Rect(x0 + x, y0 + y, w, h), max(p[2] * p[3] for p in group) / (w * h), own,
                            apart[y:y + h, x:x + w], limit,
-                           not kind.tinted and h >= cap * .8 and uneven < kind.contrast * .1 and _chroma(region[y:y + h, x:x + w], own) > 70))
+                           strong and _chroma(region[y:y + h, x:x + w], own) > 70))
 
     def continues(blob, gap):
         return gap <= max(2, cap * .18) and blob.rect.h < cap * 1.18
@@ -281,32 +286,60 @@ def _reading_height(text):
     return .75 if re.fullmatch('[acemnorsuvwxz.,]+', text) else 1.0
 
 
-def _framed(mask):
-    """Whether a line runs all around it with something drawn inside."""
+def _closed(mask):
+    """Whether a line runs all around it."""
     height, width = mask.shape
     rows, columns = mask[round(height * .25):round(height * .75)], mask[:, round(width * .25):round(width * .75)]
     near_y, near_x = max(2, round(height * .22)), max(2, round(width * .22))
     sides = (rows[:, :near_x].any(axis=1), rows[:, -near_x:].any(axis=1),
              columns[:near_y].any(axis=0), columns[-near_y:].any(axis=0))
-    inside = mask[round(height * .36):round(height * .64), round(width * .36):round(width * .64)]
-    return all(side.size and side.mean() >= .9 for side in sides) and bool(inside.size) and bool(inside.any())
+    return all(side.size and side.mean() >= .9 for side in sides)
 
 
-def _pictorial(blob, kind, read=()):
+def _middle(pixels, edge):
+    height, width = pixels.shape
+    y, x = round(height * edge), round(width * edge)
+    return pixels[y:max(y + 1, height - y), x:max(x + 1, width - x)]
+
+
+def _framed(mask):
+    """A line all around it with something drawn inside."""
+    return _closed(mask) and bool(_middle(mask, .36).any())
+
+
+def _not_printed(blob):
+    """Whether a ring read as "O" is a drawing: a button's lettering in it, or
+    the keys of a mouse. A printed O is empty and the same on all sides."""
+    if blob.mask.mean() > .62 or not _closed(blob.mask):
+        return False
+    ink = np.where(blob.mask, blob.apart, 0) / max(1.0, float(np.percentile(blob.apart[blob.mask], 90)))
+    if _middle(ink, .3).max() > .5:
+        return True
+    height, width = ink.shape
+    corners = [ink[round(height * a):round(height * b), round(width * c):round(width * d)].mean()
+               for a, b in ((.2, .45), (.55, .8)) for c, d in ((.2, .48), (.52, .8))] if min(height, width) >= 8 else [0]
+    return max(corners) - min(corners) > .25
+
+
+def _pictorial(blob, kind, read=(), prompt=False):
     """One drawing about as high as the line: not a letter, a dot or a dash.
 
     `read` are the characters the reader saw in it. They were real unless the
-    ink contradicts them: a frame around them, or a filled shape.
+    ink contradicts them: a frame around them, or a filled shape. After "press"
+    a single sign is a button (`prompt`), so less evidence will do: a printed
+    letter taken for its key would still show that letter.
     """
     r, cap, fill = blob.rect, kind.cap, blob.mask.mean()
     disc = fill >= .75  # A filled button may be a little smaller than the letters.
-    if not cap * (.7 if disc else .8) <= r.h <= cap * 2.1 or not cap * .55 <= r.w <= cap * 5.5:
+    low = .72 if blob.coloured and fill >= .6 else .7 if disc else .8
+    if not cap * low <= r.h <= cap * 2.1 or not cap * .55 <= r.w <= cap * 5.5:
         return False
     if abs(r.y + r.h / 2 - (kind.top + kind.base) / 2) > cap * .3 or fill < .1:
         return False
     solid = blob.whole >= .85 and (fill >= .62 and r.w >= cap * .8 or disc and r.w >= cap * .65)
     framed = blob.whole >= .85 and fill <= .7 and _framed(blob.mask)  # (A heavy "0" is fuller.)
-    letters = [text for text in read if not PICTURE.fullmatch(text)]
+    square = .8 * r.h <= r.w <= 1.25 * r.h
+    letters = [text for text in read if not PICTURE.fullmatch(text) and not STRAY.fullmatch(text)]
     if letters:
         # A ring or a box around something is read as "O" or as a bracket.
         if framed and all(re.search(r'[OoCcDQ0()\[\]{}|]', text) for text in letters):
@@ -314,18 +347,30 @@ def _pictorial(blob, kind, read=()):
         height = cap * max(map(_reading_height, letters))
         if disc and all(re.search(r'[\[\]{}|]', text) for text in letters):
             return True  # No printed bracket is that full: the side of a key.
+        slack = 1 if blob.limit > max(24, kind.contrast * .3) else .5  # Noise adds to the letters.
+        if prompt and blob.whole >= .85:
+            if fill >= .74 and square and r.h >= cap * .8 or r.h > cap * 1.12 + slack:
+                return True
+            if all(re.fullmatch(r'[OoCDQ0()]{1,2}', text) for text in letters) and _not_printed(blob):
+                return True
+        if blob.coloured and blob.whole >= .5:
+            if fill >= .7 and square and r.h >= cap * .85 and all(text in 'O0o' for text in letters):
+                return True  # A coin behind its price.
+            if r.h >= height * 1.08 and r.w >= cap * 1.1:
+                return True  # Wider and higher than a letter of this line.
         if r.h < cap * .92:
             return False  # Low like the word "a", which heavy type fills as well.
-        slack = 1 if blob.limit > max(24, kind.contrast * .3) else .5  # Noise adds to the letters.
         # Heavy type at a small size is as solid as a button: only a drawing
         # that stands taller than the letter it was taken for is one.
         return (solid or disc) and r.h > height * 1.1 + slack or blob.whole >= .85 and r.h > height * 1.18 + 1
     if r.h <= cap * 1.15:
         # Anything else may be a short word that nobody read.
-        if r.h < cap * .92 and not blob.coloured:
+        if blob.coloured:
+            return framed or fill >= .45 and .75 * r.h <= r.w <= 1.4 * r.h and (r.h >= cap * .92 or fill >= .6)
+        if r.h < cap * (.78 if prompt or read else .92):
             return False
         return framed or (solid or disc) and .85 * r.h <= r.w <= cap * 1.3
-    if blob.coloured and blob.whole >= .3 and .7 <= r.w / r.h <= 1.4:
+    if blob.coloured and blob.whole >= .25 and .7 <= r.w / r.h <= 1.4:
         return True  # An emoji of several parts.
     return framed or blob.whole >= .85 or blob.whole >= .5 and fill >= .5 and r.w >= cap * .9
 
@@ -359,6 +404,14 @@ def _within(blob, words):
     return [word.text for word in words if _holds(blob, word)]
 
 
+def _asks(words, index):
+    """Whether a button is due after this word: "press", "press (A) or"."""
+    if PROMPT_VERB.fullmatch(words[index].text):
+        return True
+    return (words[index].text.casefold() in ('or', 'and', '/') and
+            any(PROMPT_VERB.fullmatch(word.text) for word in words[max(0, index - 3):index]))
+
+
 def _between(image, kind, words, start, stop):
     """(icons, letters) between words[start] and words[stop].
 
@@ -373,9 +426,10 @@ def _between(image, kind, words, start, stop):
     blobs, ink_left, ink_right = found
     cap = kind.cap
     drawn, unclear = set(), False
+    prompt = len(blobs) == 1 and _asks(words, start) and all(len(words[i].text) <= 2 for i in doubtful)
     for blob in blobs:
         inside = [i for i in doubtful if _holds(blob, words[i])]
-        if _pictorial(blob, kind, [words[i].text for i in inside]):
+        if _pictorial(blob, kind, [words[i].text for i in inside], prompt):
             drawn.update(inside)
         else:
             unclear = True  # Something else is drawn here too, perhaps an unread word.
@@ -391,19 +445,28 @@ def _between(image, kind, words, start, stop):
     return blobs, []
 
 
+def _anything(image, last):
+    """A quick look at whether anything is drawn right behind a row's last word,
+    on a ground even enough to tell."""
+    behind = image[max(0, last.y):last.bottom, last.right + 1:last.right + round(last.h * 2.2), :3]
+    if behind.shape[0] < 6 or behind.shape[1] < 6:
+        return False
+    return int(np.ptp(behind[::2, ::2], axis=(0, 1)).max()) > 36
+
+
 def _after(image, kind, words, last, moving):
     """(first word replaced, icons, full stop) that end a row: after words[last]
     or after one of the doubtful words behind it. None when there are none."""
     cap = kind.cap
     for start in range(last, len(words)):
         misread = words[start + 1:]
+        left, prompt = words[start].rect.right, _asks(words, start)
         # Without a word misread there, only an even background proves that a
         # drawing belongs to the text.
-        if moving and not misread:
+        if not misread and not _anything(image, words[start].rect):
             return None
-        left = words[start].rect.right
         right = min(max([left] + [word.rect.right for word in misread]) + round(cap * 7), image.shape[1] - round(cap * .9) - 1)
-        found = right - left >= cap and _blobs(image, kind, left, right, most_uneven=1.0 if misread else .06)
+        found = right - left >= cap and _blobs(image, kind, left, right, most_uneven=1.0 if misread else .2 if prompt else .06)
         if not found:
             continue
         blobs, edge, _ = found
@@ -418,8 +481,11 @@ def _after(image, kind, words, last, moving):
         stop = []
         if len(near) > 1 and max(near[-1].rect.w, near[-1].rect.h) < cap * .4 and abs(near[-1].rect.bottom - kind.base) < cap * .2:
             stop = [near.pop()]
-        if (near and all(_pictorial(blob, kind, _within(blob, misread)) for blob in near)
+        single = prompt and len(near) == 1 and all(len(word.text) <= 2 for word in misread)
+        if (near and all(_pictorial(blob, kind, _within(blob, misread), single) for blob in near)
                 and sum(len(_within(blob, misread)) for blob in near + stop) == len(misread)):
+            if moving and not misread and not all(blob.coloured or _framed(blob.mask) for blob in near):
+                return None  # Something of the scenery may lie there for a moment.
             return start + 1, near, stop[0].rect if stop else None
     return None
 
@@ -472,10 +538,11 @@ def _rows(lines):
     for index in sorted(range(len(lines)), key=lambda i: lines[i].rect.x):
         r = lines[index].rect
         for row in rows:
-            last = lines[row[-1]].rect
+            # (The small lettering inside a wide key says nothing about the row.)
+            last = max((lines[i].rect for i in row), key=lambda box: box.h)
             low, high = sorted((r.h, last.h))
             level = min(r.bottom, last.bottom) - max(r.y, last.y) > .6 * low and high < 2.2 * low
-            if level and -low * .5 < r.x - last.right < high * 6:
+            if level and -low * .5 < r.x - lines[row[-1]].rect.right < high * 6:
                 row.append(index)
                 break
         else:
@@ -532,7 +599,7 @@ def _columns(image, rect):
 
 def _suspicious(word):
     text = word.text
-    if PICTURE.fullmatch(text) or KEY.fullmatch(text.strip('.,:;')):
+    if PICTURE.fullmatch(text) or STRAY.fullmatch(text) or KEY.fullmatch(text.strip('.,:;')):
         return True
     if re.search(r'[()\[\]{}|]', text) and len(re.sub(r'\W', '', text)) <= 2 and not re.fullmatch(r'\(.+\)', text):
         return True  # The side of a key's frame, read as a bracket.
@@ -548,7 +615,7 @@ def _sentence(words):
     texts = [word.text for word in words]
     if any(is_arabic(text) for text in texts):
         return len(texts) >= 3
-    return (len(texts) >= 5 or len(texts) >= 2 and any(text.casefold().strip('.,!?:;') in SENTENCE_WORDS for text in texts)
+    return (len(texts) >= 5 or len(texts) >= 3 and all(text.islower() for text in texts[1:]) or len(texts) >= 2 and any(text.casefold().strip('.,!?:;') in SENTENCE_WORDS for text in texts)
             or is_speaker_line(' '.join(texts)))
 
 
@@ -588,7 +655,8 @@ def _row_icons(image, lines, rows, words, moving):
     usual = sorted(gap(i, i + 1) for i in range(len(words) - 1))[(len(words) - 1) // 3] if len(words) > 3 else 0
     wide = max(.7 * height, usual + .45 * height)
     spans = [(a, b) for a, b in zip(solid, solid[1:]) if b - a > 1 or gap(a, b) > wide]
-    if moving and not spans and solid[-1] == len(words) - 1 and not _wrapped(lines, rows, words[solid[0]]):
+    if (moving and not spans and solid[-1] == len(words) - 1 and not _wrapped(lines, rows, words[solid[0]])
+            and not _anything(image, words[-1].rect)):
         return []
     places, kind = {}, None  # places: word index -> (first word after them, icons)
     while spans:
