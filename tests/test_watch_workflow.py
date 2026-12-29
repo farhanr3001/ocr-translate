@@ -101,7 +101,8 @@ def test_selector_controls_are_small_centered_and_not_crosshair():
     window = SelectionWindow(qt.primaryScreen(), LocalizationService(Settings()))
     window.multi = True
     try:
-        assert abs(window.done_rect().center().x() - window.width() // 2) < 45
+        assert abs(window.bar_rect().center().x() - window.width() // 2) <= 1
+        assert window.bar_rect().contains(window.done_rect()) and window.bar_rect().contains(window.cancel_rect())
         assert window.done_rect().width() == 36 and window.cancel_rect().width() == 36
         window.update_cursor(window.done_rect().center())
         assert window.cursor().shape() == Qt.PointingHandCursor
@@ -179,7 +180,7 @@ def test_preset_creation_does_not_change_previous_until_preset_is_started():
     assert 'app' not in app.settings.watch_presets[0]
     assert shown == [0] and saved
     Application.start_watch_preset(app, 0)
-    assert started == [([[30, 40, 200, 100], [300, 40, 200, 100]],)]
+    assert started == [([[30, 40, 200, 100], [300, 40, 200, 100]], {})]
 
 
 def test_create_new_starts_without_app_identity_or_old_preset_binding(monkeypatch):
@@ -212,7 +213,7 @@ def test_new_area_uses_window_under_selection_over_stale_explorer_focus(monkeypa
     app.selection_window = (11, 1, Rect(0, 1032, 1920, 48))  # Old focused taskbar.
     app.selection_target = None
     app.selection_purpose = 'watch_multi'
-    app.start_with_areas = lambda areas: None
+    app.start_with_areas = lambda areas, only_app=None: None
     selected = (22, 2, Rect(0, 0, 1920, 1032))
     focused = []
     monkeypatch.setattr(app_module, 'window_at_rect', lambda rect: selected)

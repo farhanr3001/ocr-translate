@@ -13,6 +13,7 @@ from .translation import HttpTranslationProvider, TranslationService, Translatio
 from .text import TextFilterService, belongs_to_region
 from .detection import TextRegionDetector, RegionTracker
 from .app_catalog import AppBlockService
+from .app_scope import AppScope
 from .anchors import VisualAnchors
 from .icons import mark, plain, shifted
 from .languages import source_of
@@ -403,6 +404,7 @@ class Engine(QObject):
         super().__init__()
         self.settings, self.store = settings, store
         self.app_blocks = AppBlockService(settings)
+        self.app_scope = AppScope(settings)
         # Physical rectangles of our overlays that screen capture can see
         # (only when Windows refuses capture exclusion). Set by the app.
         self.own_overlays = lambda: ()
@@ -542,6 +544,22 @@ class Engine(QObject):
         if getattr(self, 'follower', None):
             self.follower.clear()
 
+    def _put_away(self, index):
+        """Clear one unit alone, as another app now covers its area."""
+        state = self.zone_states.pop(index, None)
+        if state is None:
+            return
+        follower = getattr(self, 'follower', None)
+        parts = [state]
+        if follower and 'bounds' in state:
+            area = follower.area(state)
+            follower.looks.pop(area, None)
+            follower.misses.pop(area, None)
+            parts.append(follower.screens.pop(area, None) or {})
+        for part in parts:
+            for segment_id in (list(part['scene'].segments) if 'scene' in part else []) + list(part.get('away', ())):
+                self._retire_segment(part, segment_id, already_removed=True)
+
     def _drop_watch_anchors(self):
         for key in list(self.anchors.items):
             if key.startswith('watch-'):
@@ -571,6 +589,7 @@ class Engine(QObject):
         self.context = None
         self.watch_cleared.emit()
         self.watch_changed.emit(enabled)
+        self.app_scope.reset()
         if enabled:
             self.changes.start()
             self.watcher = asyncio.create_task(self._watch_loop())
@@ -643,9 +662,18 @@ class Engine(QObject):
                 if active and not (self.manual and not self.manual.done()):
                     scan_plan, outer = [], {}
                     index = 0
+                    # Areas may belong to one app: they rest while it is not what they show.
+                    scope = self.app_scope if configured and self.settings.watch_only_app else None
+                    drawn = {}
                     tiled = any(zone.w >= 1200 and zone.h >= 650 for zone in zones)
                     for bounds in zones:
-                        if bounds.w >= 1200 and bounds.h >= 650 or not configured:
+                        large = bounds.w >= 1200 and bounds.h >= 650 or not configured
+                        if scope and not scope.showing(bounds):
+                            for _ in whole_screen_tiles(bounds, (180, 320)) if large else (bounds,):
+                                Engine._put_away(self, index)
+                                index += 1
+                            continue
+                        if large:
                             try:
                                 overview = self.preview_capture.capture(bounds).copy()
                             except OSError:
@@ -654,9 +682,10 @@ class Engine(QObject):
                                 continue
                             for core, padded, (x0,y0,x1,y1) in whole_screen_tiles(bounds,overview.shape):
                                 scan_plan.append((index,Engine._reach(self,index,padded),overview[y0:y1,x0:x1],core,True))
-                                outer[index] = bounds
+                                outer[index] = drawn[index] = bounds
                                 index += 1
                         else:
+                            drawn[index] = bounds
                             scan_plan.append((index,bounds,None,None,len(zones)>1 or tiled))
                             index += 1
                     # Rotate service order, keeping stable zone IDs. A busy feed
@@ -674,6 +703,9 @@ class Engine(QObject):
                             break
                         entry = Engine._next_scan(self.zone_states, waiting, again, time.monotonic())
                         index,bounds,preview,core,multiple = entry
+                        if scope and not scope.showing(drawn[index]):
+                            Engine._put_away(self, index)
+                            continue
                         if core is not None:  # Another tile may have widened it by now.
                             bounds = self.zone_states.get(index, {}).get('reach') or bounds
                         owner = active[0]
@@ -692,6 +724,8 @@ class Engine(QObject):
                             state = self.zone_states.get(index)
                             if state is not None:
                                 state['preview'] = None
+                        if scope and not scope.showing(drawn[index]):
+                            Engine._put_away(self, index)  # It may have read the other app.
                 fast_watch = self.fast_watch and self.settings.provider == 'Built-in offline' and self.settings.scan_ms == 500
                 interval = 100 if fast_watch else min(self.settings.scan_ms, 250)
                 if Engine._calm(self, zones, 5):

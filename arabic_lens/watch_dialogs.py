@@ -66,7 +66,9 @@ class WatchPresetsDialog(QDialog):
     def set_presets(self, presets, selected=-1):
         self.list.clear()
         for preset in presets:
-            self.list.addItem(f"{preset['name']}  ·  {len(preset['areas'])} {self.t('areas')}")
+            only = preset.get('only_app')
+            self.list.addItem(f"{preset['name']}  ·  {len(preset['areas'])} {self.t('areas')}"
+                              + (f"  ·  {only['name']}" if only else ''))
         self.display.setCurrentIndex(1 if presets else 0)
         if 0 <= selected < len(presets):
             self.list.setCurrentRow(selected)

@@ -547,6 +547,8 @@ class SettingsWindow(QMainWindow):
         area_card.addWidget(self.label('Select one or more areas. Watch follows the focused app and remembers your latest setup.', 'muted'))
         count = len(self.settings.watch_areas)
         area_card.addWidget(self.label(f'{count} watch areas selected' if count else 'Entire focused window', 'muted'))
+        if count and self.settings.watch_only_app:
+            area_card.addWidget(self.label(self.t('Only while this app is showing:') + ' ' + self.settings.watch_only_app['name'], 'muted'))
         area_buttons = QHBoxLayout()
         area_buttons.addWidget(self.button('Select watch areas', lambda: self.action_requested.emit('select_watch_area'), True))
         area_buttons.addWidget(self.button(self.l.t('Add Watch Area') + ' · '

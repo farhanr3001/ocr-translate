@@ -1,10 +1,56 @@
-from PySide6.QtCore import Qt, QRect, Signal
+from PySide6.QtCore import Qt, QFileInfo, QRect, Signal
 from PySide6.QtGui import QPainter, QColor, QPen, QFont, QCursor
-from PySide6.QtWidgets import QWidget, QApplication
+from PySide6.QtWidgets import QWidget, QApplication, QComboBox, QFileIconProvider
+from .app_scope import app_key, choosable_apps, clean_app
+from .design import STYLE
 from .languages import source_of
 from .models import Rect
 from .overlay import logical_to_physical, physical_to_logical
 from .windows import exclude_capture
+
+
+class AppChoice(QComboBox):
+    """All apps, or the one app the drawn areas are for."""
+    picked = Signal(object)
+
+    def __init__(self, parent, localization):
+        super().__init__(parent)
+        self.setStyleSheet(STYLE + 'QComboBox { background: #f4faf2; font-size: 13px; padding: 5px 10px; }'
+                           'QComboBox QAbstractItemView::item { min-height: 28px; }')
+        self.setLayoutDirection(Qt.RightToLeft if localization.settings.language == 'ar' else Qt.LeftToRight)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)  # Enter and Esc stay with the capture screen.
+        self.setMaxVisibleItems(12)
+        self.setToolTip(localization.t('Translate these areas only while the chosen app is showing in them.'))
+        self.view().setTextElideMode(Qt.ElideRight)
+        self.everything = localization.t('All apps')
+        self.icons_ready = False
+        self.activated.connect(lambda index: self.picked.emit(self.itemData(index) or {}))
+        self.offer([], {})
+
+    def offer(self, apps, chosen):
+        self.clear()
+        self.addItem(self.everything, {})
+        for app in apps:
+            self.addItem(app['name'], app)
+        self.icons_ready = False
+        self.choose(chosen)
+
+    def choose(self, app):
+        key = app_key(app['path']) if app else ''
+        self.setCurrentIndex(next((i for i in range(1, self.count())
+            if key and app_key(self.itemData(i)['path']) == key), 0))
+
+    def showPopup(self):
+        if not self.icons_ready:
+            self.icons_ready, provider = True, QFileIconProvider()
+            for index in range(1, self.count()):
+                self.setItemIcon(index, provider.icon(QFileInfo(self.itemData(index)['path'])))
+        self.view().setMinimumWidth(max(self.width(), min(340, self.view().sizeHintForColumn(0) + 30)))
+        super().showPopup()
+
+    def wheelEvent(self, event):
+        event.accept()  # Never changes the app unseen.
 
 
 class SelectionWindow(QWidget):
@@ -20,6 +66,8 @@ class SelectionWindow(QWidget):
         self.multi = False
         self.areas = []
         self.setup_label = ''
+        self.apps = AppChoice(self, localization)
+        self.apps.hide()
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setGeometry(screen.geometry())
@@ -34,6 +82,8 @@ class SelectionWindow(QWidget):
                 self.finished.emit(); return
             if self.multi and self.cancel_rect().contains(point):
                 self.cancelled.emit(); return
+            if self.multi and self.bar_rect().contains(point):
+                return  # Just beside a button.
             index = self.area_at_remove_button(point) if self.multi else None
             if index is not None:
                 self.area_removed.emit(index)
@@ -60,6 +110,8 @@ class SelectionWindow(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         if self.multi:
+            self.apps.setGeometry(self.apps_rect())
+            self.apps.show()
             self.update_cursor(self.mapFromGlobal(QCursor.pos()))
 
     def mouseReleaseEvent(self, event):
@@ -82,11 +134,18 @@ class SelectionWindow(QWidget):
         elif self.multi and event.key() in (Qt.Key_Return, Qt.Key_Enter):
             self.finished.emit()
 
+    def bar_rect(self):
+        return QRect(self.width() // 2 - 154, 9, 308, 52)
+
+    def apps_rect(self):
+        bar = self.bar_rect()
+        return QRect(bar.x() + 10, bar.y() + 9, 196, 34)
+
     def done_rect(self):
-        return QRect(self.width() // 2 - 40, 17, 36, 36)
+        return QRect(self.bar_rect().x() + 216, 17, 36, 36)
 
     def cancel_rect(self):
-        return QRect(self.width() // 2 + 4, 17, 36, 36)
+        return QRect(self.bar_rect().x() + 260, 17, 36, 36)
 
     def local_areas(self):
         for index, area in enumerate(self.areas):
@@ -99,8 +158,8 @@ class SelectionWindow(QWidget):
         x = max(0, min(box.right() - size + 1, self.width() - size))
         y = max(0, min(box.top(), self.height() - size))
         button = QRect(x, y, size, size)
-        if button.intersects(self.done_rect()) or button.intersects(self.cancel_rect()):
-            button.moveTop(self.done_rect().bottom() + 5)
+        if button.intersects(self.bar_rect()):
+            button.moveTop(self.bar_rect().bottom() + 5)
         return button
 
     def area_at_remove_button(self, point):
@@ -145,7 +204,7 @@ class SelectionWindow(QWidget):
                 p.drawText(rect, Qt.AlignCenter, '×')
             p.setPen(QPen(QColor('#91a99a'), 1))
             p.setBrush(QColor(232, 243, 231, 235))
-            p.drawRoundedRect(QRect(self.width() // 2 - 48, 9, 96, 52), 15, 15)
+            p.drawRoundedRect(self.bar_rect(), 15, 15)
             for rect, symbol, color in ((self.done_rect(), '✓', '#317e59'), (self.cancel_rect(), '×', '#a54d48')):
                 p.setBrush(QColor(color)); p.setPen(Qt.NoPen); p.drawEllipse(rect)
                 p.setPen(QColor('white')); p.setFont(QFont('Segoe UI', 20, QFont.Bold))
@@ -164,6 +223,7 @@ class SelectionManager:
         self.windows = []
         self.mode = 'single'
         self.areas = []
+        self.only_app = {}
         self.multi_finished = None
         self.multi_cancelled = None
 
@@ -171,11 +231,19 @@ class SelectionManager:
         if self.windows:
             self.cancel()
             return
+        apps = []
+        if self.mode == 'multi':
+            apps = choosable_apps()
+            chosen = self.only_app
+            if chosen and not any(app_key(app['path']) == app_key(chosen['path']) for app in apps):
+                apps.insert(0, chosen)  # Not open now, still the choice.
         for screen in QApplication.screens():
             window = SelectionWindow(screen, self.localization)
             window.multi = self.mode == 'multi'
             window.areas = self.areas
             window.setup_label = getattr(self, 'setup_label', '')
+            window.apps.offer(apps, self.only_app)
+            window.apps.picked.connect(self.choose_app)
             window.selected.connect(self.add_area if window.multi else self.finish)
             window.cancelled.connect(self.cancel)
             window.finished.connect(self.finish_multi)
@@ -202,15 +270,21 @@ class SelectionManager:
                 self.on_cancel()
         self.mode = 'single'
 
-    def begin_multi(self, areas, on_finish, on_cancel, label='Watch area setup'):
+    def begin_multi(self, areas, on_finish, on_cancel, label='Watch area setup', only_app=None):
         if self.windows:
             return
         self.mode = 'multi'
         self.areas = list(areas)
+        self.only_app = clean_app(only_app)
         self.multi_finished = on_finish
         self.multi_cancelled = on_cancel
         self.setup_label = label
         self.begin()
+
+    def choose_app(self, app):
+        self.only_app = app
+        for window in self.windows:
+            window.apps.choose(app)
 
     def add_area(self, area):
         if any(existing.overlap(area) > .8 for existing in self.areas):

@@ -136,6 +136,8 @@ AR.update({
     'No presets saved': 'لا توجد إعدادات محفوظة', 'Start with Preset': 'البدء بالمحفوظ',
     'Start New': 'بدء جديد', 'Close': 'إغلاق', 'Choose a game or app': 'اختر لعبة أو تطبيقًا',
     'Choose the open window you want to watch.': 'اختر النافذة المفتوحة التي تريد مراقبتها.',
+    'All apps': 'كل التطبيقات', 'Only while this app is showing:': 'فقط أثناء ظهور هذا التطبيق:',
+    'Translate these areas only while the chosen app is showing in them.': 'تُترجم هذه المناطق فقط أثناء ظهور التطبيق المختار فيها.',
     'Choose': 'اختيار', 'areas': 'مناطق', 'Preset setup': 'إعداد منطقة محفوظة',
     'Watch area setup': 'إعداد مناطق المراقبة', 'Drag to add another area': 'اسحب لإضافة منطقة أخرى',
     'Select one or more areas. Watch follows the focused app and remembers your latest setup.':

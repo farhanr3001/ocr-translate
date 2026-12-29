@@ -77,6 +77,8 @@ class Settings:
     watch_previous_app: str = ""
     watch_origin: list | None = None
     watch_previous_origin: list | None = None
+    watch_only_app: dict = field(default_factory=dict)  # {'name', 'path'}; empty: whatever the areas show.
+    watch_previous_only_app: dict = field(default_factory=dict)
     watch_presets: list = field(default_factory=list)
     watch_startup: str = "new"
     watch_fullscreen: bool = False
@@ -190,7 +192,11 @@ class SettingsService:
             self.settings.watch_previous_origin = (clean_areas([self.settings.watch_previous_origin]) or [None])[0]
             if not isinstance(self.settings.watch_presets, list):
                 self.settings.watch_presets = []
-            self.settings.watch_presets = [dict(p, areas=clean_areas(p.get('areas')),
+            from .app_scope import clean_app
+            self.settings.watch_only_app = clean_app(self.settings.watch_only_app)
+            self.settings.watch_previous_only_app = clean_app(self.settings.watch_previous_only_app)
+            # ('app' in presets of old versions was never a restriction.)
+            self.settings.watch_presets = [dict(p, only_app=clean_app(p.get('only_app')), areas=clean_areas(p.get('areas')),
                 origin=(clean_areas([p.get('origin')]) or [None])[0]) for p in self.settings.watch_presets[:50]
                 if isinstance(p, dict) and isinstance(p.get('name'), str) and isinstance(p.get('areas'), list) and clean_areas(p.get('areas'))]
             if self.settings.source_language not in ('en', 'ar'):

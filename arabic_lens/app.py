@@ -447,11 +447,13 @@ class Application:
         elif action == 'select_watch_area' and not self.paused:
             self.begin_area_setup([])
         elif action == 'add_zone' and not self.paused:
-            self.begin_area_setup(self.settings.watch_areas)
+            self.begin_area_setup(self.settings.watch_areas, only_app=self.settings.watch_only_app)
         elif action == 'clear_watch_area':
             self.settings.watch_region = None
             self.settings.watch_areas = []
             self.settings.watch_previous = []
+            self.settings.watch_only_app = {}
+            self.settings.watch_previous_only_app = {}
             self.settings.watch_app = ''
             self.settings.watch_previous_app = ''
             self.settings.watch_origin = None
@@ -526,7 +528,7 @@ class Application:
         elif choice == 'presets':
             self.show_watch_presets()
         elif choice == 'previous':
-            self.start_with_areas(self.settings.watch_previous)
+            self.start_with_areas(self.settings.watch_previous, self.settings.watch_previous_only_app)
         else:
             self.begin_area_setup([])
 
@@ -545,7 +547,7 @@ class Application:
             dialog.delete_requested.connect(self.delete_watch_preset)
             dialog.preset_requested.connect(self.start_watch_preset)
             dialog.new_requested.connect(lambda: self.begin_area_setup([]))
-            dialog.previous_requested.connect(lambda: self.start_with_areas(self.settings.watch_previous))
+            dialog.previous_requested.connect(lambda: self.start_with_areas(self.settings.watch_previous, self.settings.watch_previous_only_app))
             dialog.dismissed.connect(self.close_watch_presets)
             self.preset_dialog = dialog
         self.preset_dialog.set_presets(self.settings.watch_presets, selected)
@@ -590,15 +592,18 @@ class Application:
         if not 0 <= index < len(self.settings.watch_presets):
             return
         preset = self.settings.watch_presets[index]
-        self.start_with_areas(preset['areas'])
+        self.start_with_areas(preset['areas'], preset.get('only_app'))
 
-    def start_with_areas(self, areas):
+    def start_with_areas(self, areas, only_app=None):
         self.hide_for_watch()
         self.settings.watch_fullscreen = False
         self.settings.watch_areas = [list(area) for area in areas]
         self.settings.watch_previous = [list(area) for area in areas]
-        # The app chooser is only a way to reveal the target during setup.
-        # Saved zones are screen areas and must never be locked to that EXE.
+        # Chosen in the capture bar; empty means whatever the areas show.
+        self.settings.watch_only_app = dict(only_app or {})
+        self.settings.watch_previous_only_app = dict(only_app or {})
+        # The chooser before a preset's setup only reveals its target. Saved
+        # zones must never be locked to that EXE by themselves.
         self.settings.watch_app = ''
         self.settings.watch_previous_app = ''
         self.settings.watch_origin = None
@@ -623,7 +628,7 @@ class Application:
         if targets:
             QTimer.singleShot(60, lambda hwnd=targets[0]['hwnd']: focus_chosen_window(hwnd))
 
-    def begin_area_setup(self, existing, preset=False, target=None):
+    def begin_area_setup(self, existing, preset=False, target=None, only_app=None):
         if self.selector.windows:
             return
         self.selection_purpose = 'watch_preset' if preset else 'watch_multi'
@@ -636,6 +641,7 @@ class Application:
         hwnd = target['hwnd'] if target else (self.selection_context[0] if self.selection_context else None)
         self.selection_window = window_identity(hwnd) if hwnd else None
         self.selection_target = target
+        self.selection_only_app = only_app
         self.selection_existing = [Rect(*area) if isinstance(area, list) else area for area in existing]
         self.hide_controls()
         if self.preset_dialog:
@@ -652,10 +658,12 @@ class Application:
         elif not self.selection_context:
             active = active_window()
             self.selection_window = window_identity(active[0]) if active else None
-        self.selector.begin_multi(self.selection_existing, self.watch_areas_selected,
-            self.selection_cancelled, 'Preset setup' if self.selection_purpose == 'watch_preset' else 'Watch area setup')
+        self.selector.begin_multi(self.selection_existing,
+            lambda areas: self.watch_areas_selected(areas, self.selector.only_app),
+            self.selection_cancelled, 'Preset setup' if self.selection_purpose == 'watch_preset' else 'Watch area setup',
+            getattr(self, 'selection_only_app', None))
 
-    def watch_areas_selected(self, areas):
+    def watch_areas_selected(self, areas, only_app=None):
         serialized = [[a.x, a.y, a.w, a.h] for a in areas]
         source = window_at_rect(areas[0]) or self.selection_window
         if source:
@@ -671,14 +679,14 @@ class Application:
             index = 1
             while name in names:
                 index += 1; name = f'{base} {index}'
-            self.settings.watch_presets.append({'name': name, 'areas': serialized})
+            self.settings.watch_presets.append({'name': name, 'areas': serialized, 'only_app': dict(only_app or {})})
             self.service.save()
             self.selection_purpose = 'quick'
             self.pending_preset_name = ''
             self.show_watch_presets(len(self.settings.watch_presets)-1)
         else:
             self.selection_purpose = 'quick'
-            self.start_with_areas(serialized)
+            self.start_with_areas(serialized, only_app)
 
     def begin_watch_selection(self):
         if self.selection_purpose != 'watch' or self.closing:
