@@ -11,7 +11,8 @@ Everything runs on your own PC: no account, no internet and no API key needed.
 
 - **Watch Mode (Alt+W):** follows parts of the screen you choose (or the whole screen) and
   translates text as it appears or changes: subtitles, chat, game menus and so on.
-  Translations disappear when the original text does.
+  Translations disappear when the original text does. While drawing the areas you can pick one open
+  app, such as a game or a browser: they are then translated only while that app is showing there.
 - **Quick Translate (Alt+Q):** drag a box over any text to translate it once.
 - **Both directions:** choose what to translate from and into under Settings → Translation.
 - **Keeps the pictures:** button prompts, keys and most emoji inside a sentence stay where they

@@ -27,6 +27,15 @@ Check the current Git state before issuing Git operations; the working checkout 
 
 ## Current verified baseline
 
+### Watch areas for one app (0.1.21)
+
+The capture bar has a dropdown before ✓: **All apps** (default) or one app with an open window. The choice covers all areas of that setup and is stored as `{'name', 'path'}` in `watch_only_app`, `watch_previous_only_app` and a preset's `only_app`. Presets of old versions may hold an `app` key; that was never a restriction and must not become one. Full-screen Watch and Quick Translate ignore the choice.
+
+- [arabic_lens/app_scope.py](arabic_lens/app_scope.py): `AppScope.showing(area)` samples nine points of an area with `WindowFromPoint`; the chosen app must own most of them. **What the area shows decides, not focus**: typing in a window on another monitor changes nothing. Points under our own windows are not counted. One check costs about 0.07 ms.
+- `app_key` compares executable paths with version numbers blanked, because Store and Squirrel apps (Claude, Discord) move to a new folder with every update. Store apps are found inside `ApplicationFrameHost`.
+- `_watch_loop` asks before each area and before and after each reading. `_put_away` clears one resting unit alone (segments, jobs, anchors, scroll looks); indices of other areas do not shift, so these stay untouched. When the app returns, the area is read afresh.
+- `tools/app_scope_check.py` (GitHub job `one-app`) runs the application over two real programs, one covering only the upper of two areas. It also runs without a chosen app and must then see the other program translated. Never run it on the user's PC. Measured there on 29 December 2026 (builds 20348 / 26100): the covered area was clear .28 / .33 s after the other program was started, none of its text was translated, the other area's overlays never blinked, and translations were back .47 / .34 s after it closed.
+
 ### Overlays go along with a scrolled page (0.1.20)
 
 **What following must not cost.** One look at a full screen takes about 20 ms, during which nothing else happens. `PageFollower.due` and `hopeful` make looks rare while a full-screen game keeps changing, and a change of at most `CARET` preview pixels (a blinking text cursor) never starts one. The first version had neither: about 130 fruitless looks on a 35-second game clip delayed first translations by 40 to 85 ms there and by .34 s on a page with a blinking cursor. Count them with `artifacts/speed-0120/looks.py`. The limit must not apply to drawn areas or to pages with a video on them, or the start of a scroll is missed (up to 1 s late).
@@ -280,7 +289,7 @@ The executable and portable ZIP were replaced after those checks. Artifacts can 
 - A click, focus change, keyboard input or scrolling somewhere else is not evidence that a source text disappeared. Invalidation must follow relevant visual/window-state evidence.
 - Each selected Watch area has independent change detection and processing state. Motion inside one area must not trigger OCR, translation or removal in an unchanged area. Motion outside every selected area must not affect their content.
 - Fullscreen has the same contract at text-block level. Changed content in a tile does not justify replacing every unchanged block inside that tile.
-- Presets and newly created areas enter the same processing pipeline. A preset is stored geometry, not a different OCR mode or an executable binding.
+- Presets and newly created areas enter the same processing pipeline. A preset is stored geometry, not a different OCR mode. It belongs to one app only if the user picked one in the capture bar (0.1.21).
 - Cancel obsolete work and reject late results by region/session revision. One failed text must not block unrelated regions or produce a permanent backlog.
 - Overlays are capture-excluded, non-focusing and click-through during ordinary use. **Ctrl+Alt held while hovering** enables controls. Recheck modifiers in mouse handlers, not just in the hover polling loop.
 - Overlay controls include dragging the body, close, collapse/expand, font zoom and copying Arabic. Keep controls compact; the close button is a 28 px circle outside the top-right corner.
@@ -322,11 +331,11 @@ Four options beneath Enable Watch are mutually exclusive, in this order:
 | Option | Activation |
 | --- | --- |
 | Watch fullscreen | Immediately watch the focused application's monitor, without selection. |
-| Create New | Hide Settings; draw one or more areas; compact centered ✓ starts Watch, × cancels. Pointer over those controls must not remain a crosshair. |
+| Create New | Hide Settings; draw one or more areas; optionally pick one open app in the bar (default All apps); ✓ starts Watch, × cancels. Pointer over those controls must not remain a crosshair. |
 | Use Previous | Immediately start with the most recently used areas. |
 | Show Presets | Hide the main window and open the compact Watch Mode preset popup. |
 
-The popup contains a selectable saved-preset list, an empty state, always-visible +/− controls (− disabled with no selection), Start with Preset, Start New, Use Previous and Close. The + flow asks for a **preset name first**, then optionally brings a selected open application forward for easy area selection. The app is only a focus aid. ✓ saves areas, returns to the popup and selects the new preset; × returns without changing saved presets. Start New begins immediately after selection, without automatically saving a preset.
+The popup contains a selectable saved-preset list, an empty state, always-visible +/− controls (− disabled with no selection), Start with Preset, Start New, Use Previous and Close. The + flow asks for a **preset name first**, then optionally brings a selected open application forward for easy area selection. That app is only a focus aid; the dropdown in the capture bar is the restriction. ✓ saves areas, returns to the popup and selects the new preset; × returns without changing saved presets. Start New begins immediately after selection, without automatically saving a preset.
 
 Previous areas automatically become the latest normal selection or last started preset. Saved presets persist until explicitly deleted. Keep these concepts separate. Stored areas are physical desktop coordinates, not responsive window-relative layouts; recapture after changing window geometry or display layout.
 
@@ -496,6 +505,7 @@ Under a restricted execution token, native capture tests may fail with `Screen c
 | `test_bundled_reader.py`, `test_moving_scenery_readings.py`, `test_screen_changes.py` | Reading over moving scenery, competing readings, change reports |
 | `test_sliding_labels.py`, `test_steady_placement.py` | Labels that move with the scenery, steady boxes that cover the original |
 | `test_scrolling.py` | Overlays follow a page at once, are cut at its edge, return with it, never take a neighbour's place; Quick Translate too |
+| `test_app_scope.py` | Areas for one app: rest and resume alone, saved with areas and presets, dropdown in the capture bar |
 | `test_long_lines.py` | Subtitles wider than a screen tile: read whole, once, without disturbing other overlays |
 | `test_film_subtitles.py` | Subtitles over a film: one overlay each, noticed where the last one stood, common misreadings repaired |
 | `test_arabic_to_english.py`, `test_short_labels_and_sentences.py` | Both directions, interface words, complete sentences |
